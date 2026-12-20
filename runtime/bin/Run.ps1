@@ -1,0 +1,156 @@
+﻿#requires -Version 5.1
+param(
+    [ValidateSet('Play','Diagnostics','Prepare')][string]$Mode = 'Play',
+    [string]$StateDirectory,
+    [string]$GameDirectory,
+    [switch]$DryRun
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Config.ps1')
+
+$state = Get-KtoStatePath $StateDirectory
+if (!$DryRun) {
+    $missing = @(Get-KtoMissingRuntime)
+    if ($missing.Count) { throw "Missing in bin: $($missing -join ', '). Re-extract the full runtime." }
+    if (Test-KtoRunnerActive) { throw 'Close the running Kadrift instance first.' }
+}
+if (!$GameDirectory) { $GameDirectory = Read-KtoGameDirectory $state }
+if (!$GameDirectory -and !$DryRun) {
+    $GameDirectory = Read-Host 'Folder containing game_scarlett_master.exe'
+}
+if (!$GameDirectory) { throw 'Run Kadrift.cmd and enter the folder containing game_scarlett_master.exe.' }
+$title = Resolve-KtoTitle ($GameDirectory.Trim().Trim('"'))
+$game = [IO.Path]::GetDirectoryName($title)
+$menuSettings = Get-KtoMenuPath $state
+$dedicated = Get-KtoDedicatedMemory
+$autoConsole = Resolve-KtoConsole auto $dedicated
+$console = Read-KtoIniValue $menuSettings 'console'
+if ($console -notin 'series-s','series-x') { $console = $autoConsole }
+$language = Read-KtoIniValue (Get-KtoSettingsPath $state) 'language'
+if ($language -notmatch '^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$') { $language = 'en' }
+$logLevel = if ($Mode -eq 'Play') { 'error' } else { 'info' }
+
+if ($Mode -eq 'Prepare') {
+    $arguments = @('prepare-shaders', $game, '--pipelines', '--lang', $language)
+} else {
+    $arguments = @('run', $title, '--execute', '--lang', $language, '--', '-skipToIIS')
+}
+
+$logDir = Join-Path $state 'logs'
+$stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+$logBase = Join-Path $logDir ($Mode.ToLowerInvariant() + '-' + $stamp)
+
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.FileName = Join-Path $PSScriptRoot 'larp.exe'
+$start.WorkingDirectory = $state
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.RedirectStandardOutput = $true
+$start.RedirectStandardError = $true
+# Only the path may contain spaces. Double the trailing slash of a drive root before the quote.
+$arguments[1] = '"' + ($arguments[1] -replace '(\\+)$', '$1$1') + '"'
+$start.Arguments = $arguments -join ' '
+
+# Use a private environment block even when invoked in an existing PowerShell session.
+$vars = $start.EnvironmentVariables
+$vars['LARP_DATA_DIR'] = Join-Path $state 'data'
+$vars['LARP_CACHE_DIR'] = Join-Path $state 'cache'
+$vars['LARP_GAME_DIR'] = $game
+$vars['LARP_KADRIFT_CONSOLE'] = $autoConsole
+$vars['LARP_RT'] = 'hardware'
+$vars['LARP_LOG'] = $logLevel
+$vars['LARP_NO_TEARING'] = '1'
+$vars['LARP_MVFG_SHORT_TAIL'] = '1'
+# Use the tested provider when the driver and SDK offer it.
+if (!$vars.ContainsKey('LARP_FSR_VERSION')) { $vars['LARP_FSR_VERSION'] = '4.1.2' }
+$vars['LARP_CONTROLS_INI'] = Join-Path $state 'controls.ini'
+foreach ($key in 'LARP_ROOT_CONSTANT_RUNS','LARP_INDIRECT_SINGLE','LARP_TARGET_VIEW_HINTS',
+    'LARP_MIPS_COVER_FAST','LARP_KEPT_REUSE','LARP_R38_STREAM_PRESSURE','LARP_R35_STABLE_MIPS',
+    'LARP_R37_FINE_MIPS','LARP_MIPS_REBOUND') {
+    $vars[$key] = '1'
+}
+$vars['LARP_SEND_AS_PREPARED_IDLE_WEIGHT'] = '128'
+if ($dedicated -gt 0 -and $dedicated -le 8GB) {
+    $vars['LARP_ARENA_KEEP'] = '160'
+    $vars['LARP_TEX_BLOCK_MB'] = '64'
+}
+
+foreach ($key in 'LARP_R38_RT_MISS','LARP_ROUND3_FIELD','LARP_R34_PASS_TIMES','LARP_R37_PASS_TIMES','LARP_KEPT_PROFILE') {
+    $vars[$key] = '0'
+}
+foreach ($key in 'RUST_FRAME_TIMES','LARP_CAPTURE','LARP_R36_VISUAL','LARP_R36_STREAM_CSV',
+    'LARP_R36_FSR_TRACE','LARP_R36_INDIRECT','LARP_CARD_TIMES','LARP_GPU_TIMING','LARP_VRAM_TRACE',
+    'LARP_FRAMESET_CPU_TIMES','LARP_SHADER_PROFILE','LARP_INFLATE_STATS','LARP_R310_PHASE_CPU',
+    'LARP_KTO310_PHASE_CPU','LARP_KTO312_THREAD_MAP','LARP_KTO39_SMALL_TRACE','LARP_R2_PSO_TRACE','LARP_KTO39_FACADE_DIR','LARP_INPUT_SCRIPT',
+    'LARP_BENCH_ID','LARP_BENCH_RUNS','LARP_KTO312_TITLE_GROUP','LARP_LANGUAGE',
+    'LARP_FRAME_GENERATOR','LARP_FRAME_GENERATION','LARP_UPSCALER','LARP_UPSCALER_SCALE','LARP_SHARPENING',
+    'LARP_XESS_FG','LARP_FG_TRACE') {
+    $vars.Remove($key)
+}
+if ($Mode -eq 'Diagnostics') { $vars['RUST_FRAME_TIMES'] = $logBase + '-frames.csv' }
+foreach ($folder in 'fsr','dlss','xess','shader-replace') {
+    $location = Join-Path $PSScriptRoot $folder
+    if ([IO.Directory]::Exists($location)) {
+        $key = if ($folder -eq 'shader-replace') { 'LARP_SHADER_REPLACE' } else { 'LARP_' + $folder.ToUpperInvariant() + '_PATH' }
+        $vars[$key] = $location
+    }
+}
+
+if ($DryRun) {
+    # Report the actual switches without printing the user's directory.
+    $arguments[1] = if ($Mode -eq 'Prepare') { '<folder>' } else { 'game_scarlett_master.exe' }
+    [pscustomobject]@{
+        mode = $Mode
+        language = $language
+        console = $console
+        physicalDedicatedBytes = $dedicated
+        menuStreamBudgetMiB = Read-KtoIniValue $menuSettings 'stream_budget'
+        menuCardBudgetMiB = Read-KtoIniValue $menuSettings 'card_budget'
+        logLevel = $vars['LARP_LOG']
+        frameCapture = $vars.ContainsKey('RUST_FRAME_TIMES')
+        liveFrameMultiplier = !$vars.ContainsKey('LARP_FRAME_GENERATION')
+        tearing = $vars['LARP_NO_TEARING'] -ne '1'
+        arguments = $arguments
+    } | ConvertTo-Json
+    return
+}
+
+$gameLocationFile = Join-Path $state 'game-dir.txt'
+if (![IO.File]::Exists($gameLocationFile) -or [IO.File]::ReadAllText($gameLocationFile).Trim() -cne $game) {
+    Write-KtoText $gameLocationFile ($game + [Environment]::NewLine)
+}
+Initialize-KtoSettings $state
+if (!(Read-KtoIniValue $menuSettings 'style')) {
+    Write-KtoIniValues $menuSettings '' ([ordered]@{ style = 'new' })
+}
+$controls = $vars['LARP_CONTROLS_INI']
+if (![IO.File]::Exists($controls)) {
+    try { [IO.File]::Open($controls, 'CreateNew', 'Write').Dispose() }
+    catch [IO.IOException] { if (![IO.File]::Exists($controls)) { throw } }
+}
+$settings = Get-KtoSettingsPath $state
+$initial = Join-Path (Split-Path -Parent $settings) 'kto-owner.ini'
+if ($Mode -ne 'Prepare' -and ![IO.File]::Exists($initial)) {
+    [IO.File]::Copy($settings,$initial,$false)
+}
+[void][IO.Directory]::CreateDirectory($logDir)
+
+# Drain both pipes concurrently. Preserve UTF-8 output and the runner's exit code on PS 5.1.
+$stdout = $stderr = $process = $null
+try {
+    $stdout = [IO.File]::Open($logBase + '.log', 'CreateNew', 'Write', 'Read')
+    $stderr = [IO.File]::Open($logBase + '.err.log', 'CreateNew', 'Write', 'Read')
+    $process = [Diagnostics.Process]::Start($start)
+    $outTask = $process.StandardOutput.BaseStream.CopyToAsync($stdout)
+    $errTask = $process.StandardError.BaseStream.CopyToAsync($stderr)
+    $process.WaitForExit()
+    [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask))
+    $code = $process.ExitCode
+} finally {
+    if ($process) { $process.Dispose() }
+    if ($stdout) { $stdout.Dispose() }
+    if ($stderr) { $stderr.Dispose() }
+}
+if ($code -ne 0) { [Console]::Error.WriteLine("Runner exited with code $code. See $logBase.err.log") }
+exit $code

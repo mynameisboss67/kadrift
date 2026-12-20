@@ -1,0 +1,63 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param([switch]$Staged)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Assert-KtoTest([bool]$Condition, [string]$Message) {
+    if (!$Condition) { throw "FAILED: $Message" }
+}
+
+$root = Split-Path -Parent $PSScriptRoot
+$runtime = if ($Staged) { Join-Path $root 'dist\Release' } else { Join-Path $root 'runtime' }
+. (Join-Path $runtime 'bin\Config.ps1')
+$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$test = Join-Path $tempRoot ('kadrift-test-' + [guid]::NewGuid().ToString('N'))
+$game = Join-Path $test ('Title [1] & ' + [char]0x0418 + [char]0x0433 + [char]0x0440 + [char]0x0430)
+$state = Join-Path $test 'state folder'
+try {
+    [void][IO.Directory]::CreateDirectory($game)
+    [IO.File]::WriteAllBytes((Join-Path $game 'game_scarlett_master.exe'), [byte[]]@())
+    $start = Join-Path $runtime 'Kadrift.cmd'
+    $play = & $start -StateDirectory $state -GameDirectory $game -DryRun | ConvertFrom-Json
+    Assert-KtoTest ($LASTEXITCODE -eq 0 -and $play.mode -eq 'Play' -and !$play.frameCapture -and
+        $play.logLevel -eq 'error' -and $play.language -eq 'en' -and !$play.tearing -and
+        $play.liveFrameMultiplier -and ($play.arguments -join ' ') -eq
+        'run game_scarlett_master.exe --execute --lang en -- -skipToIIS') 'Direct CMD with spaced Unicode folder'
+    Assert-KtoTest (![IO.Directory]::Exists($state)) 'Dry run must not write state'
+    Assert-KtoTest ((Resolve-KtoConsole auto 8GB) -eq 'series-s' -and
+        (Resolve-KtoConsole auto 12GB) -eq 'series-x' -and (Resolve-KtoConsole auto 16GB) -eq 'series-x') 'Adaptive console defaults'
+    Write-Host 'PASS  Direct CMD, Unicode directory, automatic console, quiet play, dry-run isolation'
+
+    Write-KtoText (Join-Path $state 'game-dir.txt') ($game + "`r`n")
+    Initialize-KtoSettings $state
+    $settings = Get-KtoSettingsPath $state
+    $menu = Get-KtoMenuPath $state
+    Assert-KtoTest ((Read-KtoIniValue $settings 'frame_generator') -eq 'mvfg' -and
+        (Read-KtoIniValue $settings 'frame_generation') -eq '4x' -and
+        (Read-KtoIniValue $settings 'resolution') -eq '1920x1080' -and
+        (Read-KtoIniValue $settings 'upscaler_mode') -eq 'quality 62.5%' -and
+        (Read-KtoIniValue $menu 'style') -eq 'new' -and
+        (Read-KtoIniValue $menu 'perf_overlay') -eq 'mini') 'Fresh 4x and Kadrift settings'
+    Write-KtoIniValues $settings 'picture' ([ordered]@{language='ru'; frame_generation='5x'})
+    Write-KtoIniValues $menu '' ([ordered]@{console='series-x'; stream_budget='4000'; card_budget='12288'; perf_overlay='1'})
+    $savedPicture = [IO.File]::ReadAllText($settings)
+    Initialize-KtoSettings $state
+    Assert-KtoTest ([IO.File]::ReadAllText($settings) -ceq $savedPicture) 'Saved F10 settings'
+    $play = & $start -StateDirectory $state -DryRun | ConvertFrom-Json
+    Assert-KtoTest ($LASTEXITCODE -eq 0 -and $play.language -eq 'ru' -and $play.console -eq 'series-x' -and
+        $play.menuStreamBudgetMiB -eq '4000' -and $play.menuCardBudgetMiB -eq '12288' -and
+        $play.liveFrameMultiplier -and ($play.arguments -join ' ') -eq
+        'run game_scarlett_master.exe --execute --lang ru -- -skipToIIS') 'Honor F10 selections without pinning CLI controls'
+    $diag = & (Join-Path $runtime 'Diagnostics.cmd') -StateDirectory $state -DryRun | ConvertFrom-Json
+    $prep = & (Join-Path $runtime 'Prepare-Shaders.cmd') -StateDirectory $state -DryRun | ConvertFrom-Json
+    Assert-KtoTest ($LASTEXITCODE -eq 0 -and $diag.frameCapture -and $diag.logLevel -eq 'info' -and
+        !$prep.frameCapture -and ($prep.arguments -join ' ') -eq 'prepare-shaders <folder> --pipelines --lang ru') 'Diagnostics and shader preparation'
+    Write-Host 'PASS  F10 profile preserved, Russian, console and memory budgets, separate diagnostics and shader preparation'
+} finally {
+    if ([IO.Directory]::Exists($test) -and [IO.Path]::GetDirectoryName($test) -eq $tempRoot -and
+        [IO.Path]::GetFileName($test) -match '^kadrift-test-[a-f0-9]{32}$' -and
+        !([IO.File]::GetAttributes($test) -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $test -Recurse -Force
+    }
+}
