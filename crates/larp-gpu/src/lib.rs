@@ -79,6 +79,8 @@ pub mod fsr;
 mod fgcar;
 pub mod fgrecord;
 pub mod xess;
+mod xepacing;
+mod xeunlock;
 mod fg_policy;
 pub mod xefg;
 mod fsrfg;

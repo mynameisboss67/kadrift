@@ -89,7 +89,8 @@ const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
-/// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
+/// (nogap, noedge, noshade, nocore, noboth, nofringe, noconfidence,
+/// noshadowanchor), and `mvflip` for vectors that point the other way.
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -103,6 +104,8 @@ fn switches() -> u32 {
                 "nocore" => 64,
                 "noboth" => 128,
                 "mvflip" => 256,
+                "noconfidence" => 512,
+                "noshadowanchor" => 1024,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
             };

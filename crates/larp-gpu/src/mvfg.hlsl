@@ -36,6 +36,8 @@ cbuffer Constants : register(b0)
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
+#define F_NOCONFIDENCE 512u
+#define F_NOSHADOWANCHOR 1024u
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -75,7 +77,7 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
     float bd = -1.0;
-    float2 bm = float2(0.0, 0.0);
+    int2 closest = o;
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx)
         {
@@ -84,42 +86,44 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
             if (d > bd)
             {
                 bd = d;
-                bm = mB(q);
+                closest = q;
             }
         }
+    float2 bm = bd > -1.0 ? mB(closest) : float2(0.0, 0.0);
     // An object's edge texels carry a mix of its motion and the background's; they scattered half-way into the gap
     // beside it as a streak in the object's color. Where something clearly farther is within 2 texels, take, of the
     // texels about as near as the nearest, the one whose motion differs most from that farther thing's.
     if (bd > 0.0 && (flags & F_NOEDGE) == 0u)
     {
         const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1), int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
-        float2 ms[17];
         float ds[17];
         float fd = 1e30;
-        float2 fm = float2(0.0, 0.0);
+        int2 farthest = o;
         for (int i = 0; i < 17; ++i)
         {
             const int2 q = o + (i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3)));
-            ms[i] = mB(q);
             ds[i] = rzB(q);
             if (i > 0 && max(ds[i], 0.0) < fd)
             {
                 fd = max(ds[i], 0.0);
-                fm = ms[i];
+                farthest = q;
             }
         }
         const float zn = meters(bd), zf = meters(fd);
         if (zf > zn * 1.2 + 0.1)
         {
+            const float2 fm = mB(farthest);
             float best = -1.0;
             for (int j = 0; j < 17; ++j)
                 if (ds[j] > bd * 0.9)
                 {
-                    const float e = length(ms[j] - fm);
+                    const int2 q = o + (j == 0 ? int2(0, 0) : DIRS[(j - 1) & 7] * (1 + ((j - 1) >> 3)));
+                    const float2 candidate = mB(q);
+                    const float e = length(candidate - fm);
                     if (e > best)
                     {
                         best = e;
-                        bm = ms[j];
+                        bm = candidate;
                     }
                 }
         }
@@ -258,6 +262,23 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     return false;
 }
+
+float luminance(float3 color) { return dot(color, float3(0.2126, 0.7152, 0.0722)); }
+
+// An unsupported warp can pull a copy of the foreground into a gap. Use a real
+// pixel there. Where only one endpoint exposes the background, prefer that endpoint.
+float4 unwarped_fallback(int2 p, bool hole, float2 scA, float2 scB)
+{
+    bool useA = t < 0.5;
+    if (hole)
+    {
+        const float zA = meters(rzA(int2((float2(p) + 0.5) / scA)));
+        const float zB = meters(rzB(int2((float2(p) + 0.5) / scB)));
+        if (min(zA, zB) * 1.25 + 0.15 < max(zA, zB))
+            useA = zA > zB;
+    }
+    return useA ? frameA.Load(int3(p, 0)) : frameB.Load(int3(p, 0));
+}
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(id.xy);
@@ -271,6 +292,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
     const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
+    const bool checkConfidence = (flags & F_NOCONFIDENCE) == 0u;
     float4 v = lvl[0][r];
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
@@ -341,6 +363,11 @@ bool near_edge(bool inA_, int2 q, float zP)
             }
             cm = am;
         }
+        if (best_z < 0.0 && checkConfidence)
+        {
+            outImg[p] = unwarped_fallback(p, true, scA, sc);
+            return;
+        }
         v.xyz = best_z >= 0.0 ? best : near_;
     }
     const float2 m = v.xy * sc;
@@ -355,13 +382,20 @@ bool near_edge(bool inA_, int2 q, float zP)
     bool visA = inA;
     float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
     float2 mA_land = float2(1e4, 1e4); // A's own motion where the A sample lands (unknown: huge)
-    const bool visB0 = !hole && inB;
+    const float zP = meters(v.z);
+    bool visB0 = !hole && inB;
+    if (checkConfidence && visB0 && dot(m, m) > 4.0)
+    {
+        // The splat used a dilated depth, so qB can land on the other side of a silhouette.
+        const float zB = meters(rzB(int2(qB / sc)));
+        visB0 = zB >= zP * 0.8 - 0.1 && zB <= zP * 1.25 + 0.1;
+    }
     if (visA)
     {
         // is the point hidden in A by something nearer, or did A show something much farther there?
         const int2 ra = clamp(int2(qA / scA), int2(0, 0), int2(rszA) - 1);
         mA_land = mA(ra);
-        const float zA = meters(rzA(ra)), zP = meters(v.z);
+        const float zA = meters(rzA(ra));
         // the far limit grows with the motion: a road rushing at the camera is 2-3 m farther in A than in B
         const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
         visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;
@@ -378,9 +412,8 @@ bool near_edge(bool inA_, int2 q, float zP)
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
     if (visA && visB && (flags & F_NOFRINGE) == 0u)
     {
-        const float zE = meters(v.z);
-        const bool eA = near_edge(true, int2(qA / scA), zE);
-        const bool eB = near_edge(false, int2(qB / sc), zE);
+        const bool eA = near_edge(true, int2(qA / scA), zP);
+        const bool eB = near_edge(false, int2(qB / sc), zP);
         if (eA && !eB)
             visA = false;
         else if (eB && !eA)
@@ -392,6 +425,11 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);
     const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;
     const float shB = visB ? t * max(fB, 0.02) : 0.0;
+    if (checkConfidence && shA + shB <= 0.0)
+    {
+        outImg[p] = unwarped_fallback(p, hole, scA, sc);
+        return;
+    }
     // neither usable: if only one of the two samples is inside the frame, take that one
     const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : 1.0 - t;
     const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;
@@ -411,6 +449,15 @@ bool near_edge(bool inA_, int2 q, float zP)
         {
             const float3 dw3 = abs(cA.rgb - cB.rgb);
             kdis = saturate((max(dw3.r, max(dw3.g, dw3.b)) - 10.0) / 10.0);
+            if ((flags & F_NOSHADOWANCHOR) == 0u && du < 12.0)
+            {
+                // Two warps onto the same bright road texel can agree while both
+                // miss a dark contact shadow that stays in place in screen space.
+                const float anchor = max(luminance(a0.rgb), luminance(b0.rgb));
+                const float lift = min(luminance(cA.rgb), luminance(cB.rgb)) - anchor;
+                const float stable = 1.0 - saturate((du - 4.0) / 8.0);
+                kdis = max(kdis, stable * saturate((lift - 10.0) / 16.0));
+            }
             if (min(fA, fB) < 1.0)
                 kdis = max(kdis, saturate((abs(wA - 0.5) * 2.0 - 0.1) / 0.8));
             want = kdis > 0.0;

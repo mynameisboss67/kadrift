@@ -3761,20 +3761,20 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
-fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
     if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
-        return Some(made);
+        return Some((made.0, made.1, true));
     }
-    host.upload_buffer(Pool::Bind, size)
+    host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -3785,25 +3785,71 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+    fn give(&mut self, thing: T, size: u64, most: u64, now: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now));
         None
     }
 }
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// Return cold list scratch under budget pressure. These chunks have already
+/// been returned by lists that finished on the GPU. Keep a warm reserve.
+pub(crate) fn trim_card_list_scratch() {
+    const RELEASE_PER_PASS: u64 = 16 << 20;
+    const CHUNKS_PER_PASS: usize = 4;
+    const KEEP: u64 = 16 << 20;
+    const IDLE_MS: u64 = 2_000;
+    let now = now_ms();
+    let mut freed = Vec::new();
+    let mut bytes = 0;
+    let mut count = 0;
+    {
+        let Ok(mut spare) = SPARE.try_lock() else { return };
+        let card_bytes: u64 = spare.kept.iter().filter(|(chunk, _, _)| chunk.card).map(|(_, size, _)| *size).sum();
+        let allowance = card_bytes.saturating_sub(KEEP).min(RELEASE_PER_PASS);
+        for (chunk, _, _) in spare.kept.extract_if(.., |(chunk, size, since)| {
+            if count < CHUNKS_PER_PASS && chunk.card
+                && *size <= allowance - bytes && now.saturating_sub(*since) >= IDLE_MS
+            {
+                bytes += *size;
+                count += 1;
+                true
+            } else {
+                false
+            }
+        }) {
+            freed.push(chunk);
+        }
+        spare.bytes -= bytes;
+        if count != 0 {
+            ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+            ALIVE[3].fetch_sub(count as u64, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(count as u64, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+    if !freed.is_empty() {
+        tracing::info!(bytes, "released idle command-list scratch on the card");
+        if let Some(tx) = reaper_tx() {
+            // No system RAM is held. A full or unavailable worker falls back
+            // to dropping at most this one small batch, outside the pool lock.
+            let _ = tx.try_send((0, vec![(0, 0, Box::new(freed))]));
+        }
+    }
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -3814,15 +3860,10 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = scratch_buffer(host, size)?;
+    let (buffer, data, card) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    // SAFETY: as above; a plain query.
-    let card = unsafe {
-        let mut heap = D3D12_HEAP_PROPERTIES::default();
-        buffer.GetHeapProperties(Some(&mut heap), None).is_ok() && heap.Type.0 == 5 // GPU_UPLOAD
-    };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
@@ -3841,10 +3882,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let mut freed = Vec::new();
+    let now = now_ms();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, SPARE_MOST, now) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -14054,7 +14096,7 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(align);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = scratch_buffer(host, len.next_multiple_of(256))?;
+            let (buffer, data, _) = scratch_buffer(host, len.next_multiple_of(256))?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -15641,6 +15683,7 @@ fn buffers() -> u32 {
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static XESS_NATIVE_FLIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
@@ -15698,6 +15741,7 @@ struct Presenter {
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
+    xess_native_monitor: bool,
     meter: Meter,
 }
 
@@ -16308,7 +16352,28 @@ impl Host {
             static LOG: std::sync::Once = std::sync::Once::new();
             LOG.call_once(|| tracing::info!("round3.2: 1080p SDR desktop, native swap chain even while a proxy is pending"));
         }
-        let (width, height) = if fit || crate::dlssfg::at_picture_size() { own } else { largest };
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        static NATIVE_XESS: OnceLock<bool> = OnceLock::new();
+        let mut window = None;
+        let xess_native_monitor = match presenter.as_ref() {
+            Some(p) => p.xess_native_monitor,
+            None if crate::xefg::generating_named()
+                && *NATIVE_XESS.get_or_init(|| std::env::var("LARP_XESS_NATIVE_OUTPUT").as_deref() == Ok("1")) =>
+            {
+                window = title_window();
+                window.and_then(monitor_pixels) == Some((1920, 1080))
+            }
+            None => false,
+        };
+        let xess_native = xess_native_monitor
+            && native_xess_1080(own, largest, format, crate::hdr::hdr_enabled() || crate::hdr::hdr_active());
+        let (width, height) = if xess_native {
+            (1920, 1080)
+        } else if fit || crate::dlssfg::at_picture_size() {
+            own
+        } else {
+            largest
+        };
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         // (Under AMD's swap chain with a context on it, its present callback fits the picture
@@ -16328,9 +16393,8 @@ impl Host {
                 );
             }
         }
-        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(width, height, format, window, xess_native_monitor, xess_native) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
@@ -16353,6 +16417,7 @@ impl Host {
                 Ok(()) => {
                     invalidate_target_views();
                     (p.width, p.height, p.format) = (width, height, format);
+                    XESS_NATIVE_FLIP.store(xess_native, Ordering::Relaxed);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -16427,33 +16492,29 @@ impl Host {
             for plane in &over {
                 crate::barriers::bracket_into(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE, &mut read, &mut unread);
             }
-            crate::barriers::record_textures(list, &read);
             // Intel's swap chain is told the HUD-less picture's state as a legacy one (COPY_SOURCE) and moves it with
             // legacy barriers from that state and back, so the picture must be in exactly the COPY_SOURCE layout:
             // `read` leaves subresources whose layout merely allows a copy (COMMON, GENERIC_READ, the direct queue's)
             // where they are, and a legacy barrier from a state the texture is not in is undefined (on AMD it can
             // leave compression metadata wrong). Taken there for the tag and back with `unread`.
-            let exact: Vec<[crate::barriers::Texture; 2]> = if whole && crate::xefg::presents() {
-                shown
-                    .layouts()
-                    .into_iter()
-                    .filter(|&(_, layout)| {
-                        layout != crate::barriers::LAYOUT_COPY_SOURCE
-                            && crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)
-                    })
-                    .map(|(sub, layout)| crate::barriers::around(texture, sub, layout, crate::barriers::ACCESS_COPY_SOURCE))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if !exact.is_empty() {
-                crate::barriers::record_textures(list, &exact.iter().map(|b| b[0]).collect::<Vec<_>>());
+            let xess = crate::xefg::presents();
+            if whole && xess {
+                for (sub, layout) in shown.layouts() {
+                    if layout != crate::barriers::LAYOUT_COPY_SOURCE
+                        && crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)
+                    {
+                        let [before, after] = crate::barriers::around(texture, sub, layout, crate::barriers::ACCESS_COPY_SOURCE);
+                        read.push(before);
+                        unread.push(after);
+                    }
+                }
             }
+            crate::barriers::record_textures(list, &read);
             // XeSS frame generation: the frame's inputs, with the picture before the interface planes as the HUD-less
             // one. Copied whole, that is the game's picture; else it is the back buffer once the first plane is
             // drawn on it scaled, below, as Intel's swap chain takes no HUD-less picture of another size than its
             // back buffer (larp-amd issue 339; after Not4Eric's pull request 288).
-            if whole {
+            if whole && xess {
                 if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
                     copy.hold(Box::new(inputs));
                 }
@@ -16485,7 +16546,7 @@ impl Host {
                 if !whole {
                     record_plane(self, list, &back, [width, height], format, texture, format, false, !fitted_later);
                     // Taken now (valid only now), before the interface planes go over it; left as a render target.
-                    if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
+                    if xess && let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
                         copy.hold(Box::new(inputs));
                     }
                 }
@@ -16535,9 +16596,6 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
-            if !exact.is_empty() {
-                crate::barriers::record_textures(list, &exact.iter().map(|b| b[1]).collect::<Vec<_>>());
-            }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
@@ -16570,8 +16628,8 @@ impl Host {
                 crate::antilag::before_present(&p.swap_chain);
                 let present_result = p.swap_chain.Present(0, present_flags());
                 if let Some(tag) = facade_output { tag.presented(present_result.0); }
+                crate::xefg::after_present(&p.swap_chain, present_result.0 == 0);
                 presented(present_result);
-                crate::xefg::after_present(present_result.0 == 0);
                 crate::hitch::since(crate::hitch::What::Present, called);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -16596,8 +16654,11 @@ impl Host {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        window_hint: Option<HWND>,
+        xess_native_monitor: bool,
+        xess_native: bool,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
+        let hwnd = match window_hint.or_else(title_window) {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
@@ -16628,31 +16689,7 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
+            let oversized = monitor_pixels(hwnd).is_some_and(|(mw, mh)| width > mw || height > mh);
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
             TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -16688,6 +16725,8 @@ impl Host {
                     }
                 }
             };
+            let xess_native_monitor = xess_native_monitor && crate::xefg::presents();
+            XESS_NATIVE_FLIP.store(xess_native_monitor && xess_native, Ordering::Relaxed);
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -16744,9 +16783,30 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
+                xess_native_monitor,
                 meter: Meter::new(),
             })
         }
+    }
+}
+
+/// Get the monitor's physical dimensions independently of the game's DPI settings.
+fn monitor_pixels(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: switch only this thread to per-monitor DPI awareness for the query.
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(-4); // PER_MONITOR_AWARE_V2
+        let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        known.then(|| ((mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32,
+            (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32))
     }
 }
 
@@ -18116,7 +18176,8 @@ fn switch_borderless(hwnd: HWND) {
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
-        let exact = env_on("LARP_BORDERLESS_EXACT");
+        let exact = env_on("LARP_BORDERLESS_EXACT") || (XESS_NATIVE_FLIP.load(Ordering::Relaxed)
+            && monitor_pixels(hwnd) == Some((1920, 1080)));
         let avoid_direct_flip =
             !exact && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
         // To stay in DWM Composed Flip the window must not match the monitor exactly: it is made
@@ -18994,9 +19055,28 @@ fn desktop_1080(own: (u32,u32), largest: (u32,u32), format: DXGI_FORMAT,
         && !hdr && !proxy && !xess
 }
 
+/// Keep the XeSS display images at the monitor's size even if the UI or
+/// loading screen submits a 4K plane. Game rendering still uses its own size.
+fn native_xess_1080(own: (u32, u32), largest: (u32, u32), format: DXGI_FORMAT, hdr: bool) -> bool {
+    let widescreen = |(w, h): (u32, u32)| w > 0 && h > 0 && u64::from(w) * 9 == u64::from(h) * 16;
+    format == DXGI_FORMAT_R8G8B8A8_UNORM && !hdr
+        && widescreen(own) && widescreen(largest)
+        && (1920..=3840).contains(&largest.0)
+}
+
 #[cfg(test)]
 mod desktop_output_tests {
     use super::*;
+    #[test]
+    fn xess_output_retains_1080p_across_gameplay_and_4k_loading_planes() {
+        let sdr = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(native_xess_1080((1920, 1080), (3840, 2160), sdr, false));
+        assert!(native_xess_1080((3840, 2160), (3840, 2160), sdr, false));
+        assert!(native_xess_1080((1920, 1080), (1920, 1080), sdr, false));
+        assert!(!native_xess_1080((1920, 1080), (3840, 2160), sdr, true));
+        assert!(!native_xess_1080((1920, 1080), (3440, 1440), sdr, false));
+        assert!(!native_xess_1080((1920, 1080), (7680, 4320), sdr, false));
+    }
     #[test]
     fn native_output_does_not_follow_the_hud() {
         let fit = |size| desktop_1080((1920,1080),size,DXGI_FORMAT_R8G8B8A8_UNORM,false,false,false);

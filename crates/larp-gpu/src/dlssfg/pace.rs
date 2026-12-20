@@ -1,5 +1,4 @@
-//! A bounded 2x policy for the built-in presenter. No driver fences or waits
-//! for the presenter's timer in the normal production path.
+//! Bounded scheduling for the built-in presenter.
 use std::time::{Duration, Instant};
 
 /// Do not turn a single resource stall into a long delay on the next pair.
@@ -31,6 +30,13 @@ pub(super) fn split(interval: Duration, step: Duration) -> Duration {
     let correction = (interval.abs_diff(step) / 5).min(Duration::from_micros(2400));
     let offset = if step > interval { center - correction } else { center + correction };
     offset.clamp(Duration::from_millis(8), Duration::from_millis(28))
+}
+
+/// Two faster arrivals indicate a shorter available window. A single short
+/// arrival often follows a long one and should not bunch the next group.
+pub(super) fn multi_interval(estimate: Duration, last: Duration, previous: Duration) -> Duration {
+    let recent = last.max(previous);
+    estimate.min(recent.max(estimate * 4 / 5))
 }
 
 /// Drop only a redundant intermediate picture. Never postpone the real one
@@ -84,6 +90,17 @@ pub(super) fn multi_spacing(interval: Duration, generated: u32, allow_tail: bool
     spacing
 }
 
+/// Spend part of the final slot's slack on displaying the input-bearing frame
+/// sooner. Even the last scheduled interpolation keeps its minimum gap.
+pub(super) fn multi_real_offset(step: Duration, generated: u32, spacing: MultiSpacing) -> Duration {
+    if generated < 2 {
+        return step * generated;
+    }
+    let advance = (step / 3).min(Duration::from_millis(5))
+        .min(step.saturating_sub(spacing.before_real));
+    step * generated - advance
+}
+
 /// Give the real frame its original deadline. A synthetic frame may slide later
 /// only if there is room for it between the previous Present and that deadline.
 pub(super) fn multi_due(
@@ -117,6 +134,15 @@ pub(super) fn multi_rephase(
 mod multi_tests {
     use super::*;
     use std::time::Duration as D;
+
+    #[test]
+    fn two_faster_frames_bring_the_next_real_deadline_forward() {
+        let last_estimate = D::from_millis(50);
+        assert_eq!(multi_interval(last_estimate, D::from_millis(28), D::from_millis(57)), last_estimate);
+        assert_eq!(multi_interval(last_estimate, D::from_millis(56), D::from_millis(26)), last_estimate);
+        assert_eq!(multi_interval(last_estimate, D::from_millis(41), D::from_millis(43)), D::from_millis(43));
+        assert_eq!(multi_interval(last_estimate, D::from_millis(16), D::from_millis(18)), D::from_millis(40));
+    }
 
     #[test]
     fn keeps_even_spacing_from_2x_through_6x() {
@@ -211,6 +237,15 @@ impl PairHistory {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn earlier_real_slot_preserves_minimum_spacing_and_native_pair() {
+        let step = D::from_millis(10);
+        let gap = MultiSpacing::strict(D::from_millis(8));
+        assert_eq!(multi_real_offset(step, 3, gap), D::from_millis(28));
+        assert_eq!(multi_real_offset(step, 1, gap), step);
+        assert_eq!(multi_real_offset(D::from_millis(2), 3, gap), D::from_millis(6));
+    }
+
     #[test]
     fn native_pair_gaps_include_hitches_but_never_join_unrelated_presents() {
         let mut h = PairHistory::default();

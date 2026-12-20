@@ -461,6 +461,11 @@ fn release(kind: usize, h: Heap) {
 pub(crate) fn second() {
     crate::pager::r3_reserve_tick();
     round2::refresh();
+    // Like VODKA's idle-heap trim, reclaim only unowned allocations. Use the
+    // active adapter's budget and leave texture residency to the streaming code.
+    if crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget) {
+        crate::host::trim_card_list_scratch();
+    }
     if round2::pressured() { crate::rt::r2_retire_obsolete_table(); }
     if round2::trace() { round2_memory_line(); }
     let secs = spare_secs();

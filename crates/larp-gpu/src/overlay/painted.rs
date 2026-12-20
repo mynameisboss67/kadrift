@@ -34,7 +34,7 @@ struct Recorder {
     /// The last minute's counted frames: when each ended (ms since `start`) and its time.
     minute: VecDeque<(f64, f32)>,
     /// The presents' count and the time at the last paint, and the title's frames since.
-    counts: (u64, f64, u32),
+    counts: (super::perf::PresentCounts, f64, u32),
     last_paint: f64,
     /// When the last frame was noted.
     last_frame: Option<Instant>,
@@ -44,7 +44,7 @@ struct Recorder {
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
 /// One of the title's frames reached the host's present, while the small panel shows.
-pub(super) fn frame(presents: u64) {
+pub(super) fn frame(presents: super::perf::PresentCounts) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a present that read it
     // before F9 turned the panel off must not make a record (and a thread) anew.
@@ -96,27 +96,35 @@ pub(super) fn sized(size: super::perf::Size) {
 }
 
 impl Recorder {
-    fn snapshot(&mut self, now: f64, presents: u64) -> Snapshot {
+    fn snapshot(&mut self, now: f64, presents: super::perf::PresentCounts) -> Snapshot {
         // Rates over the last paint's while.
         let (presents0, at0, frames) = self.counts;
         let secs = ((now - at0) / 1000.0).max(0.001);
         let title = f64::from(frames) / secs;
-        let screen = (presents - presents0) as f64 / secs;
+        let count = presents.presents - presents0.presents;
+        let xess_extra = presents.xess_generated - presents0.xess_generated;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd, streamline) = super::perf::generation();
+        let (mut times, _, amd, streamline) = super::perf::generation();
+        let xess = crate::xefg::presents();
+        if xess {
+            times = if xess_extra > 0 { times.max(2) } else { 0 };
+        }
         let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
+            xess_waiting: xess && xess_extra == 0 && crate::xefg::wants_inputs(),
             // (Through Streamline and AMD's swap chain our presents are the
             // title's: the generated ones are their own.)
-            screen_fps: if times > 1 && (streamline || amd) {
+            screen_fps: if xess && xess_extra > 0 {
+                (count + xess_extra) as f64 / secs
+            } else if times > 1 && (streamline || amd) {
                 title * f64::from(times)
             } else if times > 1 {
-                screen
+                count as f64 / secs
             } else {
                 title
             },
@@ -285,6 +293,7 @@ mod tests {
                 frame_ms: 16.7,
                 low1_fps: 56.0,
                 generation: (2, false),
+                xess_waiting: false,
                 screen_fps: 120.0,
                 counted: true,
                 busy: Some(93.0),

@@ -208,6 +208,19 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+pub(super) struct PresentCounts {
+    pub(super) presents: u64,
+    pub(super) xess_generated: u64,
+}
+
+fn present_counts() -> PresentCounts {
+    PresentCounts {
+        presents: PRESENTS.load(Ordering::Relaxed),
+        xess_generated: crate::xefg::generated_frames(),
+    }
+}
+
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -276,7 +289,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
+    use super::{BUSY, COPIED, Ordering, PresentCounts, Size, TOGGLES, present_counts, toggles};
 
     /// The panel's width in characters, enough for "resolution" and a
     /// render and output size of 4K. The graph has a bar for each three
@@ -334,7 +347,7 @@ mod sampler {
         minute_ms: f32,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        presents: VecDeque<(Instant, PresentCounts)>,
         /// The host's builds of the title's ray-tracing structures, and
         /// the dispatches of the layer's upscaler.
         rt: Seen,
@@ -358,7 +371,7 @@ mod sampler {
         }
         if size == Size::Small {
             // (The small panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
+            super::super::painted::frame(present_counts());
             return;
         }
         let mut held = lock();
@@ -398,7 +411,7 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        s.presents.push_back((now, present_counts()));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -709,20 +722,21 @@ mod sampler {
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
             let each = if crate::dlssfg::observed_running().is_some() { crate::dlssfg::generated_each() } else { 0 };
-            // Intel's swap chain (`crate::xefg`) shows this many pictures for each the layer presents.
-            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let xess = crate::xefg::presents();
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
-                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 => {
+                    let presents = c1.presents - c0.presents;
+                    let extra = c1.xess_generated - c0.xess_generated;
+                    let secs = t1.duration_since(t0).as_secs_f64();
                     // Under AMD's swap chain only the title's own pictures
                     // are presented by the layer; the swap chain shows the
                     // generated ones besides (`crate::fsrfg::proxy`).
                     let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
-                    Some(match xess {
-                        Some(shown_each) => rate * f64::from(shown_each),
-                        None if amd => rate * f64::from(each + 1),
-                        None => rate,
-                    })
+                    if xess {
+                        (extra > 0).then(|| (presents + extra) as f64 / secs)
+                    } else {
+                        (each > 0).then(|| presents as f64 / secs * if amd { f64::from(each + 1) } else { 1.0 })
+                    }
                 }
                 _ => None,
             };
@@ -870,6 +884,7 @@ mod sampler {
             let named = |kind: u32| match kind {
                 crate::dlss::DLSS => "DLSS".to_owned(),
                 crate::dlss::FSR => fsr(crate::fsr::version()),
+                crate::dlss::XESS => "XeSS".into(),
                 _ => larp_core::i18n::text("perf.title_own").to_owned(),
             };
             let told = crate::dlss::told();
@@ -999,17 +1014,24 @@ mod sampler {
 
 // One producer. No rendering, allocation or file I/O in the sampling path.
 static TRACE: [AtomicU64; 240] = [const { AtomicU64::new(0) }; 240];
+// Each XeSS sample packs the two cumulative counts into the corresponding trace slot.
+static XESS_TRACE: [AtomicU64; TRACE.len()] = [const { AtomicU64::new(0) }; TRACE.len()];
 static HEAD: AtomicU64 = AtomicU64::new(0);
 fn kto_sample() {
     static ZERO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let us = ZERO.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
     let tail = HEAD.load(Ordering::Relaxed) as usize % TRACE.len();
+    if crate::xefg::presents() {
+        let c = present_counts();
+        let packed = (c.presents << 32) | u64::from(c.xess_generated as u32);
+        XESS_TRACE[tail].store(packed, Ordering::Relaxed);
+    }
     TRACE[tail].store(us, Ordering::Relaxed);
     HEAD.fetch_add(1, Ordering::Release);
 }
 #[derive(Clone,Default)]
 pub struct Dashboard { pub graph: Vec<f32>, pub fps: Option<f32>, pub low: Option<f32>,
-    pub multiple: u32, pub video: VideoMemory, pub queue_busy: Option<f32>, pub ram: Option<u64> }
+    pub output_fps: Option<f32>, pub video: VideoMemory, pub queue_busy: Option<f32>, pub ram: Option<u64> }
 pub fn dashboard() -> Dashboard {
     let count = HEAD.load(Ordering::Acquire) as usize;
     let times: Vec<_> = (count.saturating_sub(TRACE.len())..count)
@@ -1018,7 +1040,23 @@ pub fn dashboard() -> Dashboard {
         .filter(|&t|t>0).map(|t| t as f32 * 0.001).collect();
     let recent=&graph[graph.len().saturating_sub(60)..];
     let fps=(!recent.is_empty()).then(||1000.0*recent.len() as f32/recent.iter().sum::<f32>());
+    let output_fps = if crate::xefg::presents() {
+        let from = count.saturating_sub(61);
+        let to = count.saturating_sub(1);
+        let sample = |i: usize| XESS_TRACE[i % TRACE.len()].load(Ordering::Relaxed);
+        let first = sample(from);
+        let last = sample(to);
+        let extra = (last as u32).wrapping_sub(first as u32);
+        let presents = ((last >> 32) as u32).wrapping_sub((first >> 32) as u32);
+        let micros = times.last().zip(times.get(times.len().saturating_sub(61)))
+            .map_or(0, |(&end, &start)| end.saturating_sub(start));
+        (extra != 0 && presents <= 60 && extra <= presents * 5 && micros != 0)
+            .then(|| (presents + extra) as f32 * 1_000_000.0 / micros as f32)
+    } else {
+        let multiple = generation().0;
+        fps.filter(|_| multiple > 1).map(|fps| fps * multiple as f32)
+    };
     Dashboard { fps, low: frame_lows(graph.iter().copied()).map(|x|1000.0/x[0]), graph,
-        multiple:generation().0, video:video(), queue_busy:busy(),
+        output_fps, video:video(), queue_busy:busy(),
         ram:crate::host::available_physical_ram().map(|n|n>>20) }
 }

@@ -2161,6 +2161,7 @@ fn queue_shown(
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
+    let previous_step = p.step;
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
         p.interval = if p.native_pair || generator == Generator::Mvfg {
@@ -2582,18 +2583,27 @@ fn queue_shown(
     }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    let step = if p.native_pair { pace::split(p.interval, p.step) } else { p.interval / (each + 1) };
-    if generator == Generator::Mvfg {
+    let interval = if generator == Generator::Mvfg {
+        pace::multi_interval(p.interval, p.step, previous_step)
+    } else {
+        p.interval
+    };
+    let step = if p.native_pair { pace::split(interval, p.step) } else { interval / (each + 1) };
+    let real_at = if generator == Generator::Mvfg {
         static SHORT_TAIL: OnceLock<bool> = OnceLock::new();
         let tail = *SHORT_TAIL.get_or_init(|| std::env::var("LARP_MVFG_SHORT_TAIL").as_deref() == Ok("1"));
-        p.multi_gap = Some(pace::multi_spacing(p.interval, each, tail));
-    }
+        let spacing = pace::multi_spacing(interval, each, tail);
+        p.multi_gap = Some(spacing);
+        now + pace::multi_real_offset(step, each, spacing)
+    } else {
+        now + step * each
+    };
     // Use the time at which the real frame arrived. CPU preparation can
     // consume an early slot; it must not shift the whole group later.
     for k in 0..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((real_at, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
     true

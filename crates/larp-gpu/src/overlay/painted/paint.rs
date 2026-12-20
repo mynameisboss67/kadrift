@@ -10,6 +10,7 @@ pub(super) struct Snapshot {
     pub(super) low1_fps: f64,
     /// Frame generation: frames shown for each of the title's (0: off), and whether it is AMD's.
     pub(super) generation: (u32, bool),
+    pub(super) xess_waiting: bool,
     /// The frames a second the screen shows (generated ones included).
     pub(super) screen_fps: f64,
     /// Whether any frame counts yet (until then the figures show "--").

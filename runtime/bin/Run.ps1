@@ -3,7 +3,8 @@ param(
     [ValidateSet('Play','Diagnostics','Prepare')][string]$Mode = 'Play',
     [string]$StateDirectory,
     [string]$GameDirectory,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$VerifyXeSS
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -29,7 +30,7 @@ $console = Read-KtoIniValue $menuSettings 'console'
 if ($console -notin 'series-s','series-x') { $console = $autoConsole }
 $language = Read-KtoIniValue (Get-KtoSettingsPath $state) 'language'
 if ($language -notmatch '^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$') { $language = 'en' }
-$logLevel = if ($Mode -eq 'Play') { 'error' } else { 'info' }
+$logLevel = if ($Mode -ne 'Play') { 'info' } elseif ($VerifyXeSS) { 'error,larp_gpu::xefg=info' } else { 'error' }
 
 if ($Mode -eq 'Prepare') {
     $arguments = @('prepare-shaders', $game, '--pipelines', '--lang', $language)
@@ -62,6 +63,9 @@ $vars['LARP_RT'] = 'hardware'
 $vars['LARP_LOG'] = $logLevel
 $vars['LARP_NO_TEARING'] = '1'
 $vars['LARP_MVFG_SHORT_TAIL'] = '1'
+$vars['LARP_R3_RAM_RESERVE'] = '1'
+$vars['LARP_UPLOAD_IDLE_PRESSURE'] = '1'
+if (!$vars.ContainsKey('LARP_XESS_NATIVE_OUTPUT')) { $vars['LARP_XESS_NATIVE_OUTPUT'] = '1' }
 # Use the tested provider when the driver and SDK offer it.
 if (!$vars.ContainsKey('LARP_FSR_VERSION')) { $vars['LARP_FSR_VERSION'] = '4.1.2' }
 $vars['LARP_CONTROLS_INI'] = Join-Path $state 'controls.ini'
@@ -85,10 +89,13 @@ foreach ($key in 'RUST_FRAME_TIMES','LARP_CAPTURE','LARP_R36_VISUAL','LARP_R36_S
     'LARP_KTO310_PHASE_CPU','LARP_KTO312_THREAD_MAP','LARP_KTO39_SMALL_TRACE','LARP_R2_PSO_TRACE','LARP_KTO39_FACADE_DIR','LARP_INPUT_SCRIPT',
     'LARP_BENCH_ID','LARP_BENCH_RUNS','LARP_KTO312_TITLE_GROUP','LARP_LANGUAGE',
     'LARP_FRAME_GENERATOR','LARP_FRAME_GENERATION','LARP_UPSCALER','LARP_UPSCALER_SCALE','LARP_SHARPENING',
-    'LARP_XESS_FG','LARP_FG_TRACE') {
+    'LARP_XESS_FG','LARP_FG_TRACE','LARP_R2_MEMORY_TRACE') {
     $vars.Remove($key)
 }
-if ($Mode -eq 'Diagnostics') { $vars['RUST_FRAME_TIMES'] = $logBase + '-frames.csv' }
+if ($Mode -eq 'Diagnostics') {
+    $vars['RUST_FRAME_TIMES'] = $logBase + '-frames.csv'
+    $vars['LARP_R2_MEMORY_TRACE'] = '1'
+}
 foreach ($folder in 'fsr','dlss','xess','shader-replace') {
     $location = Join-Path $PSScriptRoot $folder
     if ([IO.Directory]::Exists($location)) {
@@ -109,6 +116,9 @@ if ($DryRun) {
         menuCardBudgetMiB = Read-KtoIniValue $menuSettings 'card_budget'
         logLevel = $vars['LARP_LOG']
         frameCapture = $vars.ContainsKey('RUST_FRAME_TIMES')
+        memoryTrace = $vars.ContainsKey('LARP_R2_MEMORY_TRACE')
+        idleRamTrim = $vars['LARP_R3_RAM_RESERVE'] -eq '1' -and $vars['LARP_UPLOAD_IDLE_PRESSURE'] -eq '1'
+        nativeXeSSOutput = $vars['LARP_XESS_NATIVE_OUTPUT'] -eq '1'
         liveFrameMultiplier = !$vars.ContainsKey('LARP_FRAME_GENERATION')
         tearing = $vars['LARP_NO_TEARING'] -ne '1'
         arguments = $arguments

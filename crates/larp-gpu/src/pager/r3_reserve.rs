@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 const MIB: usize = 1 << 20;
-const PRESSURED_KEEP: u32 = ((96 * MIB) / super::PAGE) as u32;
+// Follow VODKA's smaller reserve for returned pages, only under measured RAM pressure.
+const PRESSURED_KEEP: u32 = ((64 * MIB) / super::PAGE) as u32;
 // Bound both OS calls and touched bitmap words on each maintenance wake.
 const MAX_CALLS: usize = 8;
 const MAX_PAGES: u32 = ((16 * MIB) / super::PAGE) as u32;

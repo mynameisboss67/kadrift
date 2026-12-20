@@ -21,7 +21,7 @@ try {
     $start = Join-Path $runtime 'Kadrift.cmd'
     $play = & $start -StateDirectory $state -GameDirectory $game -DryRun | ConvertFrom-Json
     Assert-KtoTest ($LASTEXITCODE -eq 0 -and $play.mode -eq 'Play' -and !$play.frameCapture -and
-        $play.logLevel -eq 'error' -and $play.language -eq 'en' -and !$play.tearing -and
+        $play.logLevel -eq 'error' -and $play.nativeXeSSOutput -and !$play.memoryTrace -and $play.language -eq 'en' -and !$play.tearing -and
         $play.liveFrameMultiplier -and ($play.arguments -join ' ') -eq
         'run game_scarlett_master.exe --execute --lang en -- -skipToIIS') 'Direct CMD with spaced Unicode folder'
     Assert-KtoTest (![IO.Directory]::Exists($state)) 'Dry run must not write state'
@@ -33,12 +33,12 @@ try {
     Initialize-KtoSettings $state
     $settings = Get-KtoSettingsPath $state
     $menu = Get-KtoMenuPath $state
-    Assert-KtoTest ((Read-KtoIniValue $settings 'frame_generator') -eq 'mvfg' -and
-        (Read-KtoIniValue $settings 'frame_generation') -eq '4x' -and
+    Assert-KtoTest ((Read-KtoIniValue $settings 'frame_generator') -eq 'xess' -and
+        (Read-KtoIniValue $settings 'frame_generation') -eq '5x' -and
         (Read-KtoIniValue $settings 'resolution') -eq '1920x1080' -and
-        (Read-KtoIniValue $settings 'upscaler_mode') -eq 'quality 62.5%' -and
+        (Read-KtoIniValue $settings 'upscaler_mode') -eq 'quality' -and
         (Read-KtoIniValue $menu 'style') -eq 'new' -and
-        (Read-KtoIniValue $menu 'perf_overlay') -eq 'mini') 'Fresh 4x and Kadrift settings'
+        (Read-KtoIniValue $menu 'perf_overlay') -eq 'mini') 'Fresh XeSS preset and Kadrift settings'
     Write-KtoIniValues $settings 'picture' ([ordered]@{language='ru'; frame_generation='5x'})
     Write-KtoIniValues $menu '' ([ordered]@{console='series-x'; stream_budget='4000'; card_budget='12288'; perf_overlay='1'})
     $savedPicture = [IO.File]::ReadAllText($settings)
@@ -51,7 +51,7 @@ try {
         'run game_scarlett_master.exe --execute --lang ru -- -skipToIIS') 'Honor F10 selections without pinning CLI controls'
     $diag = & (Join-Path $runtime 'Diagnostics.cmd') -StateDirectory $state -DryRun | ConvertFrom-Json
     $prep = & (Join-Path $runtime 'Prepare-Shaders.cmd') -StateDirectory $state -DryRun | ConvertFrom-Json
-    Assert-KtoTest ($LASTEXITCODE -eq 0 -and $diag.frameCapture -and $diag.logLevel -eq 'info' -and
+    Assert-KtoTest ($LASTEXITCODE -eq 0 -and $diag.frameCapture -and $diag.memoryTrace -and $diag.logLevel -eq 'info' -and
         !$prep.frameCapture -and ($prep.arguments -join ' ') -eq 'prepare-shaders <folder> --pipelines --lang ru') 'Diagnostics and shader preparation'
     Write-Host 'PASS  F10 profile preserved, Russian, console and memory budgets, separate diagnostics and shader preparation'
 } finally {

@@ -145,8 +145,10 @@ struct Api {
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
+const MOST_MULTIPLIER: u32 = 6;
+static EXTENDED: AtomicBool = AtomicBool::new(false);
 
-/// `LARP_XESS_FG`'s multiplier: 2 to 4; anything else, 0 (the menu decides).
+/// `LARP_XESS_FG`'s multiplier: 2 to 6; anything else, 0 (the menu decides).
 fn by_env() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
@@ -155,7 +157,7 @@ fn by_env() -> u32 {
             .trim_end_matches(['x', 'X'])
             .parse()
             .ok()
-            .filter(|n| (2..=4).contains(n))
+            .filter(|n| (2..=MOST_MULTIPLIER).contains(n))
             .unwrap_or(0),
         _ => 0,
     })
@@ -171,10 +173,10 @@ pub(crate) fn generating_named() -> bool {
     by_variable() || crate::dlssfg::xess_named()
 }
 
-/// The multiplier asked for now: `LARP_XESS_FG`'s, else the menu's frame generation (1: off), at most 4x.
+/// The multiplier asked for now: `LARP_XESS_FG`'s, else the menu's frame generation (1: off).
 fn asked() -> u32 {
     match by_env() {
-        0 => (crate::dlssfg::asked_count() + 1).min(4),
+        0 => (crate::dlssfg::asked_count() + 1).min(MOST_MULTIPLIER),
         n => n,
     }
 }
@@ -253,6 +255,10 @@ static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn generated_frames() -> u64 {
+    GENERATED.load(Relaxed)
+}
+
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
 pub(crate) fn status() -> Option<(String, u32)> {
     let each = SHOWN_EACH.load(Relaxed);
@@ -276,6 +282,19 @@ fn load() -> Result<Api, String> {
     };
     let xell = open("libxell.dll")?;
     let fg = open("libxess_fg.dll")?;
+    // Same provider and pacing integration as vodka-rdna v1.5.0-pre.2.
+    // Apply before creating any SDK context. Unknown provider builds keep
+    // their own limits and timing.
+    if crate::xeunlock::enabled() {
+        match crate::xeunlock::apply(fg, MOST_MULTIPLIER - 1) {
+            Ok(build) => {
+                EXTENDED.store(true, Relaxed);
+                let paced = crate::xepacing::install(fg);
+                tracing::info!(build, paced, "XeSS FG multi-frame integration initialized");
+            }
+            Err(why) => tracing::warn!(%why, "XeSS FG uses the provider's original frame limit"),
+        }
+    }
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("no {}", name.to_string_lossy()))
@@ -345,13 +364,13 @@ struct Running {
     fg: Handle,
     xell: Handle,
     id: u32,
+    slept: Option<u32>,
     flags: u32,
     enabled: bool,
     tagged: bool,
     id_valid: bool,
     gathering: bool,
-    /// The frame id last given to `xellSleep`.
-    slept: Option<u32>,
+    present_count: Option<u32>,
     meter: Meter,
     /// The frames interpolated to each now (the multiplier less one), and the most the card offers.
     interpolated: u32,
@@ -371,8 +390,8 @@ struct Meter {
     over_100: u32,
     untagged: u32,
     pauses: u32,
-    sleep_ms: f64,
-    sleep_longest_ms: f32,
+    suppressed: u32,
+    last_suppressed_status: Option<i32>,
 }
 
 impl Meter {
@@ -388,12 +407,12 @@ impl Meter {
             over_100: 0,
             untagged: 0,
             pauses: 0,
-            sleep_ms: 0.0,
-            sleep_longest_ms: 0.0,
+            suppressed: 0,
+            last_suppressed_status: None,
         }
     }
 
-    fn presented(&mut self, shown: Option<u32>) {
+    fn presented(&mut self, shown: Option<u32>, suppressed: Option<i32>) {
         let now = std::time::Instant::now();
         if let Some(last) = self.last {
             let ms = now.duration_since(last).as_secs_f32() * 1000.0;
@@ -404,13 +423,19 @@ impl Meter {
         self.last = Some(now);
         self.presents += 1;
         if let Some(n) = shown { self.shown += u64::from(n); } else { self.unknown += 1; }
+        if let Some(result) = suppressed {
+            self.suppressed += 1;
+            self.last_suppressed_status = Some(result);
+        }
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
                 selected = if generating_named() { "XeSS" } else { "another/off" },
                 active = if SHOWN_EACH.load(Relaxed)>1 { "XeSS" } else { "unconfirmed" },
                 unknown_output_presents = self.unknown,
-                "XeSS FG (Intel proxy): {:.1} base presents/s, {:.1} reported output pictures/s (lower bound if status missing); between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
+                tagged_without_generation = self.suppressed,
+                last_suppressed_status = ?self.last_suppressed_status,
+                "XeSS FG (Intel proxy): {:.1} base presents/s, {:.1} reported output pictures/s (lower bound if status missing); between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused",
                 f64::from(self.presents) / secs,
                 self.shown as f64 / secs,
                 self.longest_ms,
@@ -418,8 +443,6 @@ impl Meter {
                 self.over_100,
                 self.untagged,
                 self.pauses,
-                self.sleep_ms / f64::from(self.presents.max(1)),
-                self.sleep_longest_ms,
             );
             let last = self.last;
             *self = Meter::new();
@@ -470,12 +493,6 @@ pub(crate) fn swap_chain(
         return None;
     }
     pending.fg = fg;
-    let mut props = Properties::default();
-    let code = unsafe { (api.properties)(fg, &mut props) };
-    if code != SUCCESS || props.max_supported_interpolations == 0 {
-        refused("xefgSwapChainGetProperties / zero supported interpolations", code);
-        return None;
-    }
     let flags = INIT_INVERTED_DEPTH;
     let params = InitParams {
         application_swap_chain: null_mut(),
@@ -506,7 +523,17 @@ pub(crate) fn swap_chain(
         Ok(v) => v,
         Err(e) => { refused("QueryInterface IDXGISwapChain3", e.code().0); return None; }
     };
-    let most = props.max_supported_interpolations;
+    let mut props = Properties::default();
+    let code = unsafe { (api.properties)(fg, &mut props) };
+    if code != SUCCESS || props.max_supported_interpolations == 0 {
+        refused("xefgSwapChainGetProperties / zero supported interpolations", code);
+        return None;
+    }
+    let most = if EXTENDED.load(Relaxed) {
+        props.max_supported_interpolations.max(MOST_MULTIPLIER - 1)
+    } else {
+        props.max_supported_interpolations
+    };
     let interpolated = (asked().max(2) - 1).min(most);
     let code = unsafe { (api.set_interpolated)(fg, interpolated) };
     if code != SUCCESS { refused("xefgSwapChainSetNumInterpolatedFrames", code); return None; }
@@ -517,11 +544,13 @@ pub(crate) fn swap_chain(
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
-        most = props.max_supported_interpolations.saturating_add(1),
+        most = most.saturating_add(1),
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, id_valid: false, gathering: false, slept: None, meter: Meter::new(), interpolated, most });
+    // SAFETY: a live swap-chain proxy.
+    let present_count = unsafe { chain3.GetLastPresentCount().ok() };
+    *held() = Some(Running { fg, xell, id: 0, slept: None, flags, enabled: false, tagged: false, id_valid: false, gathering: false, present_count, meter: Meter::new(), interpolated, most });
     PRESENTS.store(true, Relaxed);
     SHOWN_EACH.store(0, Relaxed);
     Some(chain3)
@@ -558,7 +587,7 @@ pub(crate) fn tag(
     let api = api()?;
     let id = r.id;
     sleep(api, r);
-    // SAFETY: a live XeLL context; markers of the frame's id.
+    // SAFETY: a live XeLL context and this present's frame id.
     unsafe {
         for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
             (api.xell_marker)(r.xell, id, marker);
@@ -583,7 +612,8 @@ pub(crate) fn tag(
         return None;
     }
     let interpolated = (multiplier - 1).min(r.most);
-    if interpolated != r.interpolated {
+    let retuned = interpolated != r.interpolated;
+    if retuned {
         // SAFETY: a live context.
         let code = unsafe { (api.set_interpolated)(r.fg, interpolated) };
         if code == SUCCESS {
@@ -619,13 +649,15 @@ pub(crate) fn tag(
     };
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
     let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
+    let frame_render_time = crate::xepacing::render_time_ms() as f32;
+    crate::xepacing::note_fed_frame_time(f64::from(frame_render_time));
     let constants = FrameConstants {
         view,
         projection,
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
-        reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: 0.0,
+        reset_history: u32::from(input.reset || !r.enabled || retuned),
+        frame_render_time,
     };
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
@@ -657,15 +689,11 @@ pub(crate) fn tag(
     Some([input.depth, input.vectors])
 }
 
-/// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
+/// Keep XeLL's sleep and markers on the proxy's sequential present IDs.
 fn sleep(api: &Api, r: &mut Running) {
     if r.slept != Some(r.id) {
-        let started = std::time::Instant::now();
         // SAFETY: a live XeLL context.
         unsafe { (api.xell_sleep)(r.xell, r.id) };
-        let ms = started.elapsed().as_secs_f32() * 1000.0;
-        r.meter.sleep_ms += f64::from(ms);
-        r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
         r.slept = Some(r.id);
     }
 }
@@ -690,6 +718,7 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 
 /// Right before the present call: the frame's id handed to the swap chain.
 pub(crate) fn before_present() {
+    if !presents() { return; }
     let mut running = held();
     // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
     let Some(r) = running.as_mut() else { return };
@@ -703,7 +732,8 @@ pub(crate) fn before_present() {
 }
 
 /// Right after the present call: what the present showed.
-pub(crate) fn after_present(dxgi_ok: bool) {
+pub(crate) fn after_present(chain: &IDXGISwapChain3, dxgi_ok: bool) {
+    if !presents() { return; }
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
@@ -713,16 +743,28 @@ pub(crate) fn after_present(dxgi_ok: bool) {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
         dxgi_ok && r.id_valid && (api.last_status)(r.fg, &mut status) == SUCCESS
     };
-    r.id = r.id.wrapping_add(1);
-    let actual = crate::fg_policy::observed_multiplier(dxgi_ok, r.tagged, r.enabled, queried,
+    let sdk_count = crate::fg_policy::observed_multiplier(dxgi_ok, r.tagged, r.enabled, queried,
         status.is_frame_gen_enabled != 0, status.frame_gen_result, status.frames_presented);
+    // SAFETY: the live proxy counts DXGI presents, including generated ones.
+    let count = unsafe { chain.GetLastPresentCount().ok() };
+    let delta = count.zip(r.present_count).map(|(new, old)| new.wrapping_sub(old));
+    r.present_count = count;
+    let eligible = dxgi_ok && r.id_valid && r.tagged && r.enabled;
+    let actual = crate::fg_policy::xess_output_count(eligible, r.interpolated + 1, sdk_count, delta);
     r.tagged = false;
     r.id_valid = false;
     SHOWN_EACH.store(actual, Relaxed);
-    r.meter.presented(queried.then_some(status.frames_presented));
-    crate::dlssfg::trace_xess_result(queried.then_some(status.frames_presented));
-    // The next frame starts here on the presenting thread: XeLL's wait for it.
+    let output = if actual > 1 { Some(actual) } else { queried.then_some(status.frames_presented.min(1)) };
+    if tracing::enabled!(tracing::Level::INFO) {
+        let suppressed = (eligible && queried && actual <= 1).then_some(status.frame_gen_result);
+        r.meter.presented(output, suppressed);
+    }
+    crate::dlssfg::trace_xess_result(output);
+    r.id = r.id.wrapping_add(1);
     sleep(api, r);
+    if actual > 1 && GENERATED.fetch_add(u64::from(actual - 1), Relaxed) == 0 {
+        tracing::info!(shown = actual, "XeSS frame generation: generating");
+    }
     if queried && r.enabled && status.frame_gen_result < 0 {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
@@ -732,11 +774,5 @@ pub(crate) fn after_present(dxgi_ok: bool) {
         }
         set_enabled(api, r, false);
         return;
-    }
-    if actual > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
-        }
-
     }
 }

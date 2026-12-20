@@ -316,6 +316,7 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 fn preset(ratio: f32) -> (i32, &'static str) {
     match ratio {
         r if r <= 1.01 => (106, "native anti-aliasing"),
+        r if r <= 1.35 => (105, "ultra quality plus"),
         r if r <= 1.51 => (104, "ultra quality"),
         r if r <= 1.71 => (103, "quality"),
         r if r <= 2.01 => (102, "balanced"),
@@ -465,6 +466,7 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
+    pub reactive: This,
     pub output: This,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
@@ -532,6 +534,7 @@ pub(crate) fn dispatch(
         return Err(());
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
+    let reactive = crate::dlss::input_resource(list, d.reactive);
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     let flags = match s.initialised {
         Some(flags) => flags,
@@ -614,7 +617,7 @@ pub(crate) fn dispatch(
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
-        responsive_mask: std::ptr::null_mut(),
+        responsive_mask: reactive.map_or(std::ptr::null_mut(), Interface::as_raw),
         output: output.as_raw(),
         jitter,
         exposure: 1.0,
@@ -670,6 +673,7 @@ mod tests {
     #[test]
     fn presets_hold_the_title_ratios() {
         assert_eq!(preset(1.0).0, 106);
+        assert_eq!(preset(1.0 / 0.77).0, 105);
         assert_eq!(preset(1.5).0, 104); // quality, 2/3
         assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
         assert_eq!(preset(2.0).0, 102); // performance, 1/2

@@ -25,6 +25,17 @@ pub(crate) fn acknowledged_enabled(previous: bool, requested: bool, status: i32)
     if status == 0 { requested } else { previous }
 }
 
+/// Count only measured output. DXGI supplies a fallback when the SDK's status
+/// does not confirm generation. Discard outliers from a change of state.
+pub(crate) fn xess_output_count(eligible: bool, limit: u32, sdk_count: u32, dxgi_delta: Option<u32>) -> u32 {
+    if !eligible {
+        return 0;
+    }
+    [Some(sdk_count), dxgi_delta].into_iter().flatten()
+        .find(|count| (2..=limit).contains(count))
+        .unwrap_or(0)
+}
+
 pub(crate) fn can_release(last_submitted: u64, completed: u64) -> bool {
     // D3D12's removed-device sentinel is also >= the last submitted value.
     completed >= last_submitted
@@ -66,6 +77,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn xess_output_uses_measured_counts() {
+        assert_eq!(xess_output_count(true, 4, 3, Some(4)), 3);
+        assert_eq!(xess_output_count(true, 4, 0, Some(4)), 4);
+        assert_eq!(xess_output_count(true, 4, 0, Some(1)), 0);
+        assert_eq!(xess_output_count(true, 4, 0, Some(53)), 0);
+        assert_eq!(xess_output_count(true, 4, 0, None), 0);
+        assert_eq!(xess_output_count(false, 4, 4, Some(4)), 0);
     }
     #[test]
     fn disable_and_reenable_are_acknowledged() {

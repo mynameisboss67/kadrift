@@ -28,6 +28,8 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     };
     if s.generation.0 > 1 {
         group(&mut parts, "FG", format!("{:.0}", s.screen_fps), S_ACCENT);
+    } else if s.xess_waiting {
+        group(&mut parts, "FG", "—".into(), S_LABEL);
     }
     if panels::shows(Part::SmallDetail) {
         parts.push((format!("{:.1}", s.frame_ms), true, S_TEXT));

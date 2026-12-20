@@ -2,21 +2,23 @@
 
 [Русский](README.ru.md) · [Quick start](QUICKSTART.md) · [Release notes](RELEASE-NOTES.md) · [Credits](CREDITS.md)
 
-Kadrift 3.13 is a Windows x64 compatibility runner based on LARP-AMD 4.7.4. Extract the Windows x64 package and run `Kadrift.cmd`. Graphics, frame generation, language and the performance panel are configured inside the game.
+Kadrift 3.14 is a Windows x64 compatibility runner based on LARP-AMD 4.7.4 and tuned for AMD Radeon. Extract the Windows x64 package, run `Kadrift.cmd`, and select the folder that contains your game executable. Graphics settings and frame generation are configured in-game with F10.
 
-The recommended preset starts at 1080p with FSR and MVFG 4×. The VRAM budget follows the active adapter. The runner can detect a single adapter with at least 12 GiB of dedicated memory and choose Series X. Automatic uses Series S when capacity detection is inconclusive. F10 holds the player’s overrides and marks settings applied at the next start.
+On a matching 1080p display, Kadrift can present and generate frames at 1920×1080 even when the game submits a 4K interface plane. The recommended preset requests XeSS FG 5× and uses FSR Quality. This experimental snapshot uses the original XeSS SDK DLL and modifies frame generation behavior in memory to allow 5× on the tested RX 6600 XT. The XeSS SDK is subject to its own terms. F9 and F10 show the reported XeSS output rate separately from base FPS. MVFG offers 2×–6×.
+
+The VRAM budget comes from the active adapter. Automatic console selection uses Series X when it detects one adapter with at least 12 GiB of dedicated VRAM, and Series S otherwise. Existing settings remain available in F10 after updating.
 
 ## Build from source
 
 Use an x64 Visual Studio developer shell with C++ build tools, Windows SDK with DXC and Rust via rustup. The repository pins the toolchain. Supply your title files outside the source tree.
 
 ```powershell
-$env:LARP_RELEASE_VERSION = '4.7.4 Kadrift 3.13'
-$env:VODKA_BUILD_ID = 'kadrift313-public'
+$env:LARP_RELEASE_VERSION = '4.7.4 Kadrift XeSS 1080p Test'
+$env:VODKA_BUILD_ID = 'kadrift314-xess5x'
 cargo build --locked --release -p larp
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tools\Test-Public.ps1
 ```
 
-Place the x64 `D3D12Core.dll` from [Agility SDK 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) under `D3D12`. Run `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tools\Stage-Runtime.ps1 -RequireBinaries` to stage the executable, CMD scripts and built replacement shaders. The redistributable package additionally uses the AMD FSR SDK 2.4.0 signed x64 DLLs and `LICENSE.md` under `target\vendor\fsr`, SDL3.dll and `LICENSE.txt` under `target\vendor\sdl`, and `D3D12\LICENSE.txt`. Stage AMD’s `THIRD-PARTY-NOTICES.md` next to its license and the Windows dependency notices as `target\vendor\Rust-dependencies.txt`. Pass `-WithRedistributables` to include them. See [credits](CREDITS.md).
+Place the x64 `D3D12Core.dll` from [Agility SDK 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) under `D3D12`. Stage with `tools\Stage-Runtime.ps1 -RequireBinaries`. The Windows package adds the AMD FSR SDK 2.4.0 DLLs and notices under `target\vendor\fsr`, the Intel-signed XeSS SDK 3.0.2 DLLs and `LICENSE.txt` under `target\vendor\xess`, SDL3.dll and its license under `target\vendor\sdl`, the Microsoft license under `D3D12`, and `target\vendor\Rust-dependencies.txt`. Pass `-WithRedistributables` to include them.
 
-Kadrift is licensed under GPL-3.0-or-later. See [LICENSE](LICENSE).
+Kadrift is distributed under GPL-3.0-or-later. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

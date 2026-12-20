@@ -1791,11 +1791,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if let Some(m)=&v.metrics {
         let x=geo.x(hx0);
         let number = |v: Option<f32>| v.map_or_else(|| "—".into(), |n| format!("{n:.1}"));
-        let fg = if m.multiple > 1 {
-            number(m.fps.map(|n| n * m.multiple as f32))
-        } else {
-            t("menu.choice.off").to_owned()
-        };
+        let fg = m.output_fps.map_or_else(|| t("menu.choice.off").to_owned(), |n| number(Some(n)));
         for (i, (label, value)) in [
             (kto("Base FPS", "Реальные FPS"), number(m.fps)),
             (kto("With frame gen", "С генерацией"), fg),

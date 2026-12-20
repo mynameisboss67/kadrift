@@ -182,8 +182,7 @@ fn serve_with_limit(request: &Request, limit: usize, mip: bool, detail: bool) ->
         || {
             let compressed = super::unpacked_source(request, 0)?;
             let mut data = vec![0; size as usize];
-            let n = super::inflate(&compressed, &mut data)
-                .map_err(|hr| super::fail(request, hr, "zlib"))?;
+            let n = super::inflate_request(request, &compressed, &mut data)?;
             data.truncate(n);
 
             Ok(Arc::new(data))

@@ -38,6 +38,7 @@ use larp_gpu::mips::Destination;
 mod destinations;
 mod inflate_cache;
 mod mip_policy;
+mod retry;
 mod wake;
 mod stats;
 mod store;
@@ -201,11 +202,6 @@ struct QueueDesc {
     unknown: u64,
 }
 
-/// The least staging space without `LARP_DSTORAGE_STAGING_MB`: the title's
-/// 32 MiB holds streamed requests back that the workers could run at once
-/// (from thanos-larp, GPL-3.0).
-const LEAST_STAGING: u64 = 128 << 20;
-
 extern "system" fn create_queue(
     _: Factory,
     desc: *const QueueDesc,
@@ -252,9 +248,18 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// Match vodka-rdna's staging floor for the machine's installed RAM.
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gib) if gib >= 20 => 128 << 20,
+        Some(gib) if gib < 14 => STAGING,
+        _ => 64 << 20,
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(LEAST_STAGING));
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(staging_floor(total_ram_gib())));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -483,7 +488,7 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
@@ -513,9 +518,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; COST.len()],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; COST.len()],
     mip_priority: bool,
     detail_credit: mip_policy::Priority,
 }
@@ -624,12 +629,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
                     blocked: None,
-                    clock: [0; 3],
+                    clock: [0; COST.len()],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; COST.len()],
                     mip_priority: larp_gpu::mips::r39_mip_priority(),
                     detail_credit: mip_policy::Priority::default(),
                 }),
@@ -956,7 +961,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: (priority.clamp(-1, 2) + 1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1604,8 +1609,20 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => inflate_request(request, source, out),
     }
+}
+
+fn inflate_request(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    inflate(source, out).or_else(|hr| {
+        if request.options != ZLIB {
+            return Err(fail(request, hr, "zlib"));
+        }
+        retry::recover(request, source, out).map_err(|why| {
+            tracing::debug!(why, "dstorage: archive retry did not recover the record");
+            fail(request, hr, "zlib")
+        })
+    })
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -2366,9 +2383,9 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
-            clock: [0; 3],
+            clock: [0; COST.len()],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; COST.len()],
             mip_priority: false,
             detail_credit: mip_policy::Priority::default(),
         }
@@ -2397,6 +2414,35 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn staging_floor_tracks_installed_ram() {
+        assert_eq!(staging_floor(Some(8)), 32 << 20);
+        assert_eq!(staging_floor(Some(13)), 32 << 20);
+        assert_eq!(staging_floor(Some(14)), 64 << 20);
+        assert_eq!(staging_floor(Some(15)), 64 << 20);
+        assert_eq!(staging_floor(Some(19)), 64 << 20);
+        assert_eq!(staging_floor(Some(20)), 128 << 20);
+        assert_eq!(staging_floor(None), 64 << 20);
+    }
+
+    #[test]
+    fn realtime_requests_have_their_own_weighted_class() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 32));
+        lanes.lanes.insert(2, Lane::new(2, 32));
+        for _ in 0..16 {
+            push_read(&mut lanes, 1, 4096);
+            push_read(&mut lanes, 2, 4096);
+        }
+        let mut served = [0; 3];
+        for _ in 0..12 {
+            let job = lanes.start().unwrap();
+            served[job.lane as usize] += 1;
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(served, [0, 2, 10]);
     }
 
     #[test]

@@ -1,14 +1,9 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 
 function Get-KtoStatePath([string]$Override) {
     if ($Override) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Override) }
     $appData = [Environment]::GetFolderPath('LocalApplicationData')
-    $current = Join-Path $appData 'Kadrift'
-    $previous = Join-Path $appData 'Kto-toraner'
-    if (![IO.Directory]::Exists($current) -and [IO.Directory]::Exists($previous)) {
-        return $previous
-    }
-    return $current
+    return Join-Path $appData 'Kadrift-XeSS5x'
 }
 
 function Read-KtoGameDirectory([string]$StatePath) {

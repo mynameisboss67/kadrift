@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 [CmdletBinding()]
 param(
     [Alias('Profile')][ValidateSet('Release','Debug','Diag')][string]$Configuration = 'Release',
@@ -33,6 +33,19 @@ if ($WithRedistributables) {
         'amd_fidelityfx_framegeneration_dx12.dll') {
         $files["bin\fsr\$dll"] = Join-Path $root "target\vendor\fsr\$dll"
     }
+    foreach ($dll in 'libxess.dll','libxess_fg.dll','libxell.dll') {
+        $path = Join-Path $root "target\vendor\xess\$dll"
+        if (![IO.File]::Exists($path)) { throw "Missing XeSS runtime file: $dll" }
+        $signature = Get-AuthenticodeSignature -LiteralPath $path
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Intel Corporation') {
+            throw "XeSS runtime must be signed by Intel: $dll"
+        }
+        $files["bin\xess\$dll"] = $path
+    }
+    $files['licenses\Intel-XeSS.txt'] = Join-Path $root 'target\vendor\xess\LICENSE.txt'
+    foreach ($locale in 'en.json','ru.json') {
+        $files["bin\locales\$locale"] = Join-Path $root "locales\$locale"
+    }
     $files['bin\SDL3.dll'] = Join-Path $root 'target\vendor\sdl\SDL3.dll'
     $files['licenses\AMD-FSR.md'] = Join-Path $root 'target\vendor\fsr\LICENSE.md'
     $files['licenses\AMD-FSR-Third-Party.md'] = Join-Path $root 'target\vendor\fsr\THIRD-PARTY-NOTICES.md'
@@ -42,6 +55,7 @@ if ($WithRedistributables) {
     $files['licenses\Microsoft-D3D12.txt'] = Join-Path $root 'D3D12\LICENSE.txt'
     $files['LICENSE'] = Join-Path $root 'LICENSE'
     $files['CREDITS.md'] = Join-Path $root 'CREDITS.md'
+    $files['NOTICE.md'] = Join-Path $root 'NOTICE.md'
     $files['licenses\libdeflate.txt'] = Join-Path $root 'third-party\libdeflate-1.27\COPYING'
     $files['licenses\Opus.txt'] = Join-Path $root 'third-party\opus-1.5.2\COPYING'
     $files['QUICKSTART.md'] = Join-Path $root 'QUICKSTART.md'
