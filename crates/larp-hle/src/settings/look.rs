@@ -90,10 +90,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.memory", &["+stream_budget", "+card_budget"])],
     ),
     (
-        "kto.tab.pacing", &[("kto.section.frames", &["frame_rate","sync_interval","frame_generation","frame_generator","+fg_backend","reflex","antilag2"]),
+        "kto.tab.pacing", &[("kto.section.frames", &["frame_rate","sync_interval","frame_generation","frame_generator","+xell_early","+fg_backend","reflex","antilag2"]),
             ("kto.section.camera", &["+vehicle_auto_center","first_person"])],
     ),
-    ("kto.tab.profiles", &[("kto.section.profiles", &["*p0","*p1","*p2","*p3","*export","*import"])]),
+    ("kto.tab.profiles", &[("kto.section.profiles", &["*p0","*p3","*export","*import"])]),
     ("look.tab.benchmark", &[("kto.section.benchmark", &["*bench_run", "*bench_record"])]),
     (
         "look.tab.display",
@@ -122,7 +122,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.panels",
                 &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
             ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
+            (
+                "look.section.panel_expanded",
+                &["+panel_graph", "+panel_memory", "+panel_resolutions", "+panel_queue"],
+            ),
         ],
     ),
     (
@@ -133,7 +136,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail"]),
         ],
     ),
     (
@@ -274,6 +277,9 @@ fn t(key: &str) -> &str {
         "kto.tab.pacing" => kto("Frame pacing", "Плавность"),
         "kto.section.frames" => kto("Frames", "Кадры"),
         "kto.section.camera" => kto("Driving camera   ·   F8", "Камера за рулём   ·   F8"),
+        "look.start.xell_early.label" => kto("XeLL early input (experimental)", "Ранний ввод XeLL (эксперимент)"),
+        "look.start.xell_early.about" => kto("Move XeLL's wait ahead of the game tick once XeSS frame generation is active.",
+            "После запуска генерации XeSS переносит ожидание XeLL в начало игрового такта."),
         "kto.tab.profiles" => kto("Profiles", "Профили"),
         "kto.section.profiles" => kto("Compare and apply", "Сравнить и применить"),
         "kto.section.benchmark" => kto("Benchmark and diagnostics", "Тест и диагностика"),
@@ -468,15 +474,6 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
-                if act & CONFIRM != 0 {
-                    super::extra::toggle_performance_preset(s);
-                } else if act & RIGHT != 0 {
-                    super::extra::apply_performance_preset(s);
-                } else if act & (RESET | LEFT) != 0 {
-                    super::extra::restore_performance_preset(s);
-                }
-            }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
@@ -619,6 +616,7 @@ fn view(s: &State) -> View {
     let chinese = larp_core::i18n::language().starts_with("zh");
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
+    larp_gpu::overlay::perf::dashboard_visible(tab==0);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
     let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
@@ -871,7 +869,6 @@ fn view(s: &State) -> View {
             let mut notes = if matches!(
                 o.key,
                 "display_mode"
-                    | "graphics_preset"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
@@ -935,6 +932,9 @@ fn view(s: &State) -> View {
                 if unused(s, opt) {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
+            }
+            if let Some(impact) = graphics_impact(opt.def.key) {
+                notes.push(format!("\t{impact}"));
             }
             match (&opt.env, opt.def.env) {
                 (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
@@ -1791,10 +1791,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if let Some(m)=&v.metrics {
         let x=geo.x(hx0);
         let number = |v: Option<f32>| v.map_or_else(|| "—".into(), |n| format!("{n:.1}"));
-        let fg = m.output_fps.map_or_else(|| t("menu.choice.off").to_owned(), |n| number(Some(n)));
+        let fg = number(m.output_fps);
         for (i, (label, value)) in [
-            (kto("Base FPS", "Реальные FPS"), number(m.fps)),
-            (kto("With frame gen", "С генерацией"), fg),
+            (t("k9.base"), number(m.fps)),
+            (t("k9.output"), fg),
             (t("perf.1pct_low"), number(m.low)),
         ].into_iter().enumerate() {
             let col=geo.x(hx0+i as f32*232.0);
@@ -1819,6 +1819,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             c.text(x, geo.y(y), &text, font, WHITE);
             y += 30.0;
         };
+        if let Some((k,v))=&m.test_row {summary(format!("{k}    {v}"));}
         let samples = m.graph.len().min(144);
         summary(format!("{}   ·   {} {samples}",
             kto("Base frame time, ms", "Время базового кадра, мс"), kto("Samples", "Отсчёты")));
@@ -1826,7 +1827,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             summary(format!("{label}    {value}"));
         }
         let ram = m.ram.map_or_else(|| "—".into(), |v| format!("{v} {}", kto("MiB", "МиБ")));
-        summary(format!("{}    {ram}", kto("Free RAM", "Свободно RAM")));
+        summary(format!("{}    {ram}", t("k9.ram")));
         let queue = larp_gpu::overlay::perf::queue_percent(m.queue_busy);
         summary(format!("{}    {queue}", kto("GPU queue", "Очередь GPU")));
         summary(kto(
@@ -1834,8 +1835,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             "Доля времени с работой в очереди. Загрузка чипа может отличаться.",
         ).into());
         summary(kto(
-            "FG FPS is estimated. Navigate the menu to refresh.",
-            "С FG — оценка. Снимок обновляется при навигации.",
+            "Output is backend-reported, not monitor scan-out. Navigate to refresh.",
+            "Вывод по данным бэкенда, не сканирование монитора. Обновляется при навигации.",
         ).into());
         hy = y;
     }
@@ -1935,6 +1936,20 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn f9_expanded_sections_are_four_distinct_hud_rows() {
+        let hud = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.hud").expect("HUD tab");
+        let (_, rows) = hud.1.iter()
+            .find(|(heading, _)| *heading == "look.section.panel_expanded")
+            .expect("expanded F9 controls");
+        assert_eq!(rows.len(), 4);
+        for part in larp_gpu::overlay::panels::PARTS {
+            let row = format!("+{}", part.key());
+            assert!(rows.contains(&row.as_str()), "{row}");
+            assert!(super::super::extra::start(part.key()).is_some(), "{row} must resolve to a menu option");
+        }
     }
 
     #[test]
@@ -2039,11 +2054,30 @@ mod tests {
     }
 }
 
+fn graphics_impact(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "resolution" | "upscaler_mode" | "scaling_mode" =>
+            kto("Higher values: high GPU impact, moderate VRAM impact.",
+                "Выше значение: сильная нагрузка на GPU, средняя на VRAM."),
+        "texture_detail" | "texture_quality" | "texture_distance_all" =>
+            kto("Higher values: high VRAM impact, usually low GPU impact.",
+                "Выше значение: сильная нагрузка на VRAM, обычно слабая на GPU."),
+        "object_detail_distance" | "grass_lod" | "tree_quality" =>
+            kto("Higher values: CPU and GPU load can rise in dense scenes.",
+                "Выше значение: нагрузка на CPU и GPU может расти в плотных сценах."),
+        "local_shadow_quality" | "directional_shadow_quality" | "shadow_soft_shadows" =>
+            kto("Higher values: moderate to high GPU impact, scene-dependent.",
+                "Выше значение: средняя или сильная нагрузка на GPU, зависит от сцены."),
+        "frame_generation" | "frame_generator" =>
+            kto("More generated frames add presentation work. Input still follows the game's frame rate.",
+                "Больше вставленных кадров увеличивает нагрузку вывода. Ввод зависит от базовых кадров."),
+        _ => return None,
+    })
+}
+
 fn profile_name(i: usize) -> &'static str {
     match i {
         0 => kto("Initial settings", "Исходные настройки"),
-        1 => kto("Quality · experimental", "Качество · эксперимент"),
-        2 => kto("Performance · experimental", "Производительность · эксперимент"),
         3 => kto("Restore previous settings", "Вернуть предыдущие"),
         _ => unreachable!("invalid profile index"),
     }
@@ -2055,17 +2089,17 @@ fn no_profile_changes() -> &'static str {
 
 fn profile_delta(s:&State,i:usize)->Vec<(usize,super::Pick)> {
     let mut changes=Vec::new();
-    let file=if i==3 {"kto-previous.ini"} else {"kto-owner.ini"};
-    let preset=std::fs::read_to_string(s.path.with_file_name(file)).unwrap_or_default();
+    let file = match i {
+        0 => "kto-owner.ini",
+        3 => "kto-previous.ini",
+        _ => unreachable!("invalid profile index"),
+    };
+    let preset = std::fs::read_to_string(s.path.with_file_name(file)).unwrap_or_default();
     for (o,opt) in s.opts.iter().enumerate() {
         if opt.env.is_some() {continue;}
         let key=opt.def.key;
-        let val=match (i,key) {
-            (1,"upscaler_mode")=>Some("quality"),
-            (2,"upscaler_mode")=>Some("balanced"),
-            (1|2,_)=>None,
-            _=>preset.lines().filter_map(|l|l.split_once('=')).find(|(k,_)|k.trim()==key).map(|(_,v)|v.trim())
-        };
+        let val = preset.lines().filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.trim() == key).map(|(_, value)| value.trim());
         if let Some(v)=val {
             let to=if v=="default" {None} else if let Some(k)=opt.def.choices.iter().position(|c|c.text==v){Some(k)}else{continue};
             if opt.wanted!=to {changes.push((o,to));}

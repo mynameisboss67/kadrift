@@ -9,6 +9,8 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use larp_gpu::overlay::panels::{self, Part};
+
 use super::State;
 use super::menu;
 
@@ -35,8 +37,13 @@ pub(super) struct Start {
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
 
+const fn panel_toggle(part: Part) -> Start {
+    Start { key: part.key(), store: Store::Menu, values: ON_OFF, first: Some(part.variable()) }
+}
+
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
+    Start { key: "xell_early", store: Store::Menu, values: ON_OFF, first: Some("KADRIFT_XELL_EARLY") },
     Start {
         key: "sun_cascade_shadows",
         store: Store::Menu,
@@ -160,7 +167,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
         first: Some("LARP_PANEL_OPACITY"),
     },
     Start {
@@ -169,7 +176,10 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
         first: Some("LARP_PANEL_COLOR"),
     },
-    Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
+    panel_toggle(Part::Graph),
+    panel_toggle(Part::Memory),
+    panel_toggle(Part::Resolutions),
+    panel_toggle(Part::Queue),
     Start {
         key: "display_mode",
         store: Store::Menu,
@@ -188,15 +198,6 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
         first: Some("--card-budget"),
-    },
-    Start {
-        key: "graphics_preset",
-        store: Store::Menu,
-        values: &[
-            ("performance", "menu.choice.performance"),
-            ("restore", "look.preset.performance.restore"),
-        ],
-        first: None,
     },
 ];
 
@@ -288,13 +289,14 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
 
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
-    if STARTS[i].key == "graphics_preset" {
-        return usize::from(performance_backup_available(s));
-    }
     let o = &STARTS[i];
     if o.key == "panel_shown" {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
+    }
+    if let Some(part) = Part::from_key(o.key) {
+        // Show the actual live value, including any inherited startup override.
+        return usize::from(!panels::enabled(part));
     }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
@@ -303,10 +305,14 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
 }
 
-/// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
+/// Keep percentage controls in increasing order without putting their defaults first.
 fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+    let default = match o.key {
+        "panel_scale" => "100",
+        "panel_opacity" => "75",
+        _ => return 0,
+    };
+    o.values.iter().position(|(v, _)| *v == default).unwrap_or(0)
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -330,10 +336,13 @@ pub fn set_by_menu(var: &'static str) {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
-    if o.key == "panel_shown" {
-        // At once and not kept: the panel at the start is `perf_overlay`'s.
-        larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
-        println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+    if matches!(o.key,"panel_shown"|"perf_overlay") {
+        super::save_pending_f9(s);
+        if o.key=="panel_shown" {
+            larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
+        }
+        // Explicit off is recorded too, so no launcher seed replaces it.
+        menu::save_perf(s,value);
         return;
     }
     match o.store {
@@ -346,7 +355,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
-        larp_gpu::overlay::panels::set(o.key, value);
+        panels::set(o.key, value);
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
         return;
     }
@@ -407,93 +416,6 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     }
     menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
-}
-
-const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "ultra performance"),
-    ("texture_detail", "2 levels down"),
-];
-const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
-
-fn performance_backup_key(key: &str) -> String {
-    format!("{PERFORMANCE_BACKUP_MARKER}_{key}")
-}
-
-pub(super) fn performance_backup_available(s: &State) -> bool {
-    menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1")
-}
-
-/// Apply only the two graphics options with a documented, direct performance
-/// trade-off. Save their previous values in menu_style.ini for later restore.
-pub(super) fn apply_performance_preset(s: &mut State) {
-    let had_backup = performance_backup_available(s);
-    let targets: Vec<(usize, &str, super::Pick)> = PERFORMANCE_SETTINGS
-        .iter()
-        .filter_map(|&(key, value)| {
-            let index = s.opts.iter().position(|o| o.def.key == key)?;
-            let opt = &s.opts[index];
-            if opt.env.is_some() {
-                return None;
-            }
-            Some((index, key, super::parse(opt.def, value)?))
-        })
-        .collect();
-
-    if targets.is_empty() {
-        s.menu.note = Some(larp_core::i18n::text("look.preset.performance.fixed").to_owned());
-        return;
-    }
-
-    if !had_backup {
-        for &(index, key, _) in &targets {
-            let opt = &s.opts[index];
-            let previous = opt.wanted.map_or_else(
-                || "default".to_owned(),
-                |i| opt.def.choices[i].text.to_owned(),
-            );
-            menu::set_value(s, &performance_backup_key(key), Some(&previous));
-        }
-        menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
-    }
-
-    for (index, _, value) in targets {
-        menu::change(s, index, value);
-    }
-    s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
-}
-
-/// Restore the exact values captured before the first preset application.
-pub(super) fn restore_performance_preset(s: &mut State) {
-    if !performance_backup_available(s) {
-        s.menu.note = Some(larp_core::i18n::text("look.preset.performance.no_backup").to_owned());
-        return;
-    }
-
-    let previous: Vec<(usize, super::Pick)> = PERFORMANCE_SETTINGS
-        .iter()
-        .filter_map(|&(key, _)| {
-            let value = menu::value(s, &performance_backup_key(key))?;
-            let index = s.opts.iter().position(|o| o.def.key == key)?;
-            Some((index, super::parse(s.opts[index].def, &value)?))
-        })
-        .collect();
-
-    for (index, value) in previous {
-        menu::change(s, index, value);
-    }
-    for &(key, _) in PERFORMANCE_SETTINGS {
-        menu::set_value(s, &performance_backup_key(key), None);
-    }
-    menu::set_value(s, PERFORMANCE_BACKUP_MARKER, None);
-    s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
-}
-
-pub(super) fn toggle_performance_preset(s: &mut State) {
-    if performance_backup_available(s) {
-        restore_performance_preset(s);
-    } else {
-        apply_performance_preset(s);
-    }
 }
 
 // ---------------------------------------------------------------- restart
@@ -657,22 +579,6 @@ mod tests {
         assert!(still_a_folder);
     }
 
-    #[test]
-    fn performance_preset_only_uses_known_picture_settings() {
-        for &(key, value) in PERFORMANCE_SETTINGS {
-            let setting = larp_game::settings::SETTINGS
-                .iter()
-                .find(|setting| setting.key == key)
-                .unwrap();
-            assert_eq!(
-                setting.page,
-                larp_game::settings::Page::Picture,
-                "{key} must remain a tested picture setting"
-            );
-            assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
-        }
-    }
-
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way
     /// the menu's row does: borderless written, windowed (the default) taken
     /// out, and a switch to what is already kept writes nothing.
@@ -721,7 +627,54 @@ mod tests {
     }
 
     #[test]
-    fn every_start_option_has_a_default_first_and_distinct_values() {
+    fn panel_section_toggles_write_and_reopen_the_existing_menu_profile() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("kadrift-f10-parts-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).expect("a scratch profile");
+        let menu_path = dir.join("menu_style.ini");
+        std::fs::write(&menu_path, "style = new\nperf_overlay = mini\ncard_budget = 8192\n").unwrap();
+        let open = || State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let mut s = open();
+        for part in panels::PARTS {
+            let idx = start(part.key()).expect("F10 row wired");
+            assert_eq!(STARTS[idx].first, Some(part.variable()));
+            assert_eq!(STARTS[idx].values[default_of(&STARTS[idx])].0, "1");
+            assert_eq!(menu::value(&s, part.key()), None);
+            panels::set_enabled(part, true);
+            set(&mut s, idx, 1);
+            assert_eq!(current(&s, idx), 1, "{part:?} live off");
+            let saved = menu::value(&open(), part.key()).expect("persisted value from reopened profile");
+            assert_eq!(saved, "0");
+            assert_eq!(panels::startup_visibility(&saved), Some("0"));
+        }
+        for part in panels::PARTS {
+            assert!(!panels::enabled(part), "{part:?} still off");
+        }
+        for part in panels::PARTS {
+            let idx = start(part.key()).unwrap();
+            set(&mut s, idx, 0);
+            assert_eq!(current(&s, idx), 0);
+            assert_eq!(menu::value(&open(), part.key()), None, "default remains implicit");
+        }
+        let opacity = &STARTS[start("panel_opacity").unwrap()];
+        assert_eq!(opacity.values[default_of(opacity)].0, "75");
+        assert_eq!(menu::value(&open(), "perf_overlay").as_deref(), Some("mini"));
+        assert_eq!(menu::value(&open(), "card_budget").as_deref(), Some("8192"));
+        assert!(!dir.join("settings.ini").exists(), "no title setting changed");
+        std::fs::remove_file(menu_path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn every_start_option_has_a_valid_default_and_distinct_values() {
         for o in STARTS {
             let mut seen: Vec<&str> = Vec::new();
             for (v, _) in o.values {

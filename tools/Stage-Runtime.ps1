@@ -14,7 +14,7 @@ $build = Join-Path $root ('target\' + $Configuration.ToLowerInvariant())
 
 # Never walk the source runtime. It can contain local paths, saves, logs or downloads.
 $files = [ordered]@{}
-foreach ($relative in 'Kadrift.cmd','Diagnostics.cmd','Prepare-Shaders.cmd','bin\Config.ps1','bin\recommended.ini','bin\Run.ps1') {
+foreach ($relative in 'Kadrift.cmd','bin\Config.ps1','bin\Cache.ps1','bin\recommended.ini','bin\Run.ps1') {
     $files[$relative] = Join-Path (Join-Path $root 'runtime') $relative
 }
 

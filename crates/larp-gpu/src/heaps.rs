@@ -461,10 +461,19 @@ fn release(kind: usize, h: Heap) {
 pub(crate) fn second() {
     crate::pager::r3_reserve_tick();
     round2::refresh();
+    let after_settings = crate::cardmem::settings_trim_active();
     // Like VODKA's idle-heap trim, reclaim only unowned allocations. Use the
     // active adapter's budget and leave texture residency to the streaming code.
-    if crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.budget) {
+    if crate::cardmem::figures().is_some_and(|f| {
+        let target = if crate::host::amd_scratch_policy() {
+            f.target().max(f.budget / 2)
+        } else {
+            f.budget
+        };
+        target != 0 && f.used >= target
+    }) || after_settings {
         crate::host::trim_card_list_scratch();
+        if crate::host::amd_scratch_policy() { crate::allocators::trim_cold(); }
     }
     if round2::pressured() { crate::rt::r2_retire_obsolete_table(); }
     if round2::trace() { round2_memory_line(); }
@@ -473,7 +482,7 @@ pub(crate) fn second() {
         return;
     }
     static LAST_PRESSURE_RELEASE: AtomicU64 = AtomicU64::new(0);
-    let pressured = round2::pressured();
+    let pressured = round2::pressured() || after_settings;
     crate::ownedslab::pressure_sweep(pressured);
     let now = if pressured {crate::host::now_us()/1_000_000} else {0};
     let mut released = Vec::new();

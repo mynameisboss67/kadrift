@@ -1,14 +1,18 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 param(
     [ValidateSet('Play','Diagnostics','Prepare')][string]$Mode = 'Play',
     [string]$StateDirectory,
     [string]$GameDirectory,
+    [string]$CacheDirectory,
     [switch]$DryRun,
-    [switch]$VerifyXeSS
+    [switch]$VerifyXeSS,
+    [switch]$EarlyInput,
+    [switch]$CpuExperiment
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Config.ps1')
+. (Join-Path $PSScriptRoot 'Cache.ps1')
 
 $state = Get-KtoStatePath $StateDirectory
 if (!$DryRun) {
@@ -30,7 +34,9 @@ $console = Read-KtoIniValue $menuSettings 'console'
 if ($console -notin 'series-s','series-x') { $console = $autoConsole }
 $language = Read-KtoIniValue (Get-KtoSettingsPath $state) 'language'
 if ($language -notmatch '^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$') { $language = 'en' }
-$logLevel = if ($Mode -ne 'Play') { 'info' } elseif ($VerifyXeSS) { 'error,larp_gpu::xefg=info' } else { 'error' }
+$logLevel = if ($Mode -ne 'Play') { 'info' } elseif ($VerifyXeSS) {
+    'error,larp_gpu::xefg=info,larp_gpu::xepacing=info'
+} else { 'error' }
 
 if ($Mode -eq 'Prepare') {
     $arguments = @('prepare-shaders', $game, '--pipelines', '--lang', $language)
@@ -56,7 +62,12 @@ $start.Arguments = $arguments -join ' '
 # Use a private environment block even when invoked in an existing PowerShell session.
 $vars = $start.EnvironmentVariables
 $vars['LARP_DATA_DIR'] = Join-Path $state 'data'
-$vars['LARP_CACHE_DIR'] = Join-Path $state 'cache'
+$vars['LARP_CACHE_DIR'] = if ($CacheDirectory) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDirectory)
+} else { Join-Path $state 'cache' }
+$vars['KADRIFT_UI_THEME'] = 'standard'
+if ($EarlyInput) { $vars['KADRIFT_XELL_EARLY'] = '1' }
+if (!$vars.ContainsKey('LARP_DSTORAGE_CACHE_GB')) { $vars['LARP_DSTORAGE_CACHE_GB'] = '4' }
 $vars['LARP_GAME_DIR'] = $game
 $vars['LARP_KADRIFT_CONSOLE'] = $autoConsole
 $vars['LARP_RT'] = 'hardware'
@@ -92,6 +103,13 @@ foreach ($key in 'RUST_FRAME_TIMES','LARP_CAPTURE','LARP_R36_VISUAL','LARP_R36_S
     'LARP_XESS_FG','LARP_FG_TRACE','LARP_R2_MEMORY_TRACE') {
     $vars.Remove($key)
 }
+if ($CpuExperiment -and $Mode -ne 'Prepare') {
+    # Finish the known draw set first. When it is ready, keep a separate
+    # urgent worker, with only one additional worker for background work.
+    $vars['LARP_PIPELINE_HOLD'] = 'drawn'
+    $vars['LARP_PIPELINE_BACKGROUND_THREADS'] = '1'
+    $vars.Remove('LARP_PIPELINE_WAIT_MS')
+}
 if ($Mode -eq 'Diagnostics') {
     $vars['RUST_FRAME_TIMES'] = $logBase + '-frames.csv'
     $vars['LARP_R2_MEMORY_TRACE'] = '1'
@@ -117,6 +135,13 @@ if ($DryRun) {
         logLevel = $vars['LARP_LOG']
         frameCapture = $vars.ContainsKey('RUST_FRAME_TIMES')
         memoryTrace = $vars.ContainsKey('LARP_R2_MEMORY_TRACE')
+        fsrVersion = $vars['LARP_FSR_VERSION']
+        overlayTheme = $vars['KADRIFT_UI_THEME']
+        earlyInput = if ($vars.ContainsKey('KADRIFT_XELL_EARLY')) { $vars['KADRIFT_XELL_EARLY'] -eq '1' }
+            else { (Read-KtoIniValue $menuSettings 'xell_early') -ne '0' }
+        pipelineHold = $vars['LARP_PIPELINE_HOLD']
+        pipelineBackgroundWorkers = $vars['LARP_PIPELINE_BACKGROUND_THREADS']
+        storageCacheGiB = $vars['LARP_DSTORAGE_CACHE_GB']
         idleRamTrim = $vars['LARP_R3_RAM_RESERVE'] -eq '1' -and $vars['LARP_UPLOAD_IDLE_PRESSURE'] -eq '1'
         nativeXeSSOutput = $vars['LARP_XESS_NATIVE_OUTPUT'] -eq '1'
         liveFrameMultiplier = !$vars.ContainsKey('LARP_FRAME_GENERATION')
@@ -125,6 +150,9 @@ if ($DryRun) {
     } | ConvertTo-Json
     return
 }
+
+try { Update-KadriftCache $vars['LARP_CACHE_DIR'] }
+catch { Write-Warning "Cache maintenance skipped: $($_.Exception.Message)" }
 
 $gameLocationFile = Join-Path $state 'game-dir.txt'
 if (![IO.File]::Exists($gameLocationFile) -or [IO.File]::ReadAllText($gameLocationFile).Trim() -cne $game) {

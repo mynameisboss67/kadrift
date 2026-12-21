@@ -117,7 +117,7 @@ static STICK_DELTA: AtomicPair = AtomicPair::new();
 /// and counts it took: a second camera blending in during the same engine tick
 /// (or within 1.5 ms) gets the same counts.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-static LATCH: std::sync::Mutex<(usize, u64, u32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
+static LATCH: std::sync::Mutex<LookLatch> = std::sync::Mutex::new(LookLatch::NEW);
 /// The window raw input was registered for (fallback path when dedicated raw thread is off).
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// True while the dedicated `HWND_MESSAGE` raw-input thread has registered mouse
@@ -246,8 +246,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // A secondary camera can be idle while the live camera still needs
     // this tick's counts. Publish the same decision to routing and FrameWarp.
+    let look_time = now_us();
     let mut tick = TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let locked = tick.record(now_us(), now_ms, block_locked);
+    let locked = tick.record(look_time, now_ms, block_locked);
     let changed = LOOK_LOCKED_BY_BLOCK.swap(locked, Ordering::Relaxed) != locked;
     if changed {
         larp_gpu::framewarp::set_look_locked(locked);
@@ -272,7 +273,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let (sx, sy) = (zoom(0x30), zoom(0x34));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
-    let (dx, dy) = take_delta(block as usize, now_ms, scale);
+    let (dx, dy) = take_delta(block as usize, look_time, now_ms, scale);
     if dx == 0 && dy == 0 {
         return;
     }
@@ -296,27 +297,40 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
-/// Decides whether a secondary camera block should reuse the latched delta from
-/// the same engine tick (or within 1.5 ms if `engine_ms` is unavailable).
-#[inline]
-fn share_latched(
-    last_block: usize,
-    block: usize,
-    last_us: u64,
-    now: u64,
-    last_ms: u32,
+struct LookLatch {
+    time_us: u64,
     engine_ms: u32,
-) -> bool {
-    if last_block == 0 || block == last_block {
-        return false;
+    delta: (i32, i32),
+    cameras: [usize; 8],
+}
+
+impl LookLatch {
+    const NEW: Self = Self { time_us: 0, engine_ms: 0, delta: (0, 0), cameras: [0; 8] };
+
+    fn reuse(&mut self, camera: usize, now: u64, engine_ms: u32) -> Option<(i32, i32)> {
+        if self.time_us == 0 || !same_tick(self.time_us, now, self.engine_ms, engine_ms) {
+            return None;
+        }
+        if self.cameras.contains(&camera) { return Some((0, 0)); }
+        let Some(slot) = self.cameras.iter_mut().find(|block| **block == 0) else { return Some((0, 0)) };
+        *slot = camera;
+        Some(self.delta)
     }
-    same_tick(last_us, now, last_ms, engine_ms)
+
+    fn begin(&mut self, camera: usize, now: u64, engine_ms: u32, delta: (i32, i32)) {
+        *self = Self { time_us: now, engine_ms, delta, ..Self::NEW };
+        self.cameras[0] = camera;
+    }
 }
 
 #[inline]
 fn same_tick(last_us: u64, now: u64, last_ms: u32, engine_ms: u32) -> bool {
     let dt = now.saturating_sub(last_us);
-    dt < 1_500 || (engine_ms != 0 && engine_ms == last_ms && dt < 50_000)
+    if engine_ms != 0 && last_ms != 0 {
+        engine_ms == last_ms && dt < 50_000
+    } else {
+        dt < 1_500
+    }
 }
 
 /// Track whether every block in the current tick has disabled camera look.
@@ -347,8 +361,7 @@ impl TickLock {
 }
 
 /// The counts for one run of the look on `block`.
-fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
-    let now = now_us();
+fn take_delta(block: usize, now: u64, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     if !CAPTURED.load(Ordering::Relaxed)
         || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
@@ -360,15 +373,14 @@ fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
         return (0, 0);
     }
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_ms, last_dx, last_dy) = *latch;
-    if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
-        return (last_dx, last_dy);
+    if let Some(delta) = latch.reuse(block, now, engine_ms) {
+        return delta;
     }
     let (dx, dy) = RAW_DELTA.take();
     // Only a fresh drain advances the watermark. A second camera can reuse
     // this latch while new raw packets are already queued for the next tick.
     larp_gpu::framewarp::mark_input_consumed(scale);
-    *latch = (block, now, engine_ms, dx, dy);
+    latch.begin(block, now, engine_ms, (dx, dy));
     (dx, dy)
 }
 
@@ -410,7 +422,7 @@ pub(crate) fn camera_locked_for_minigame() -> bool {
 
 fn discard_raw() {
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    *latch = (0, 0, 0, 0, 0);
+    *latch = LookLatch::NEW;
     RAW_DELTA.clear();
     larp_gpu::framewarp::discard_mouse();
 }
@@ -1789,7 +1801,7 @@ unsafe fn install_menus(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+    use super::{AtomicPair, LookLatch, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, window_class};
 
     #[test]
     fn mouse_owner_tells_ours_from_another_window_or_none() {
@@ -1923,17 +1935,18 @@ mod tests {
     }
 
     #[test]
-    fn share_latched_shares_across_blending_cameras_in_same_engine_tick() {
-        // Same block never reuses latch (next frame of same camera drains fresh delta).
-        assert!(!share_latched(0x1000, 0x1000, 10_000, 10_500, 500, 500));
-        // Different block within 1.5 ms shares even without engine_ms.
-        assert!(share_latched(0x1000, 0x2000, 10_000, 11_000, 0, 0));
-        // Different block > 1.5 ms later in the SAME engine tick shares.
-        assert!(share_latched(0x1000, 0x2000, 10_000, 18_000, 500, 500));
-        // Different block in a NEW engine tick (> 1.5 ms later) drains fresh delta.
-        assert!(!share_latched(0x1000, 0x2000, 10_000, 43_333, 500, 533));
-        // Stale (> 50 ms) never shares even if engine clock paused.
-        assert!(!share_latched(0x1000, 0x2000, 10_000, 70_000, 500, 500));
+    fn blending_cameras_receive_a_packet_once_and_never_share_across_known_ticks() {
+        let mut latch = LookLatch::NEW;
+        assert_eq!(latch.reuse(1, 10_000, 500), None);
+        latch.begin(1, 10_000, 500, (12, -9));
+        assert_eq!(latch.reuse(2, 10_500, 500), Some((12, -9)));
+        assert_eq!(latch.reuse(1, 10_550, 500), Some((0, 0)));
+        assert_eq!(latch.reuse(2, 10_600, 500), Some((0, 0)));
+        assert_eq!(latch.reuse(3, 10_650, 501), None);
+        assert_eq!(latch.reuse(3, 70_000, 500), None);
+        latch.begin(1, 80_000, 0, (3, 5));
+        assert_eq!(latch.reuse(2, 81_000, 0), Some((3, 5)));
+        assert_eq!(latch.reuse(3, 81_500, 0), None);
     }
 
     #[test]

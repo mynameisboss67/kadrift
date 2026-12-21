@@ -2080,8 +2080,19 @@ pub(crate) fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
-/// The process's private memory that is in the PC's physical memory (the
-/// performance panel's RAM row). The private bytes are not that on
+/// Current process working set (private and shared resident pages). Unlike
+/// commit/pagefile usage this is always RAM. An absent PSAPI sample stays absent.
+pub(crate) fn process_working_set()->Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut v=PROCESS_MEMORY_COUNTERS{cb:size_of::<PROCESS_MEMORY_COUNTERS>() as u32,..Default::default()};
+    // SAFETY: this process and a correctly sized local counters structure.
+    let ok=unsafe {K32GetProcessMemoryInfo(GetCurrentProcess(),&raw mut v,v.cb)};
+    (ok!=0).then_some(v.WorkingSetSize as u64)
+}
+
+/// The process's private-memory approximation for existing diagnostics.
+/// The F9 RAM row uses process_working_set instead. Private bytes are not resident bytes on
 /// Windows: they count every page committed, touched or not, and whatever
 /// else the system charges to the process's commit. Windows reports the
 /// private working set in the longer form of the counters
@@ -3718,7 +3729,7 @@ unsafe impl Send for Scratch {}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        give_chunks(std::mem::take(&mut self.chunks));
+        give_chunks(&mut self.chunks);
     }
 }
 
@@ -3727,8 +3738,12 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
+/// A first request larger than the small chunk can still fit in 1 MiB.
+const SCRATCH_MEDIUM: u64 = 1 << 20;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// A reset list can reuse a small allocation for its chunk descriptors.
+const SCRATCH_DESCRIPTOR_RESERVE: usize = 8;
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3774,20 +3789,31 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64, u64)>,
+    small: Vec<(T, u64)>,
+    medium: Vec<(T, u64)>,
+    large: Vec<(T, u64)>,
     bytes: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { small: Vec::new(), medium: Vec::new(), large: Vec::new(), bytes: 0 }
+    }
+
+    fn bucket(&mut self, size: u64) -> &mut Vec<(T, u64)> {
+        match size {
+            SCRATCH_FIRST => &mut self.small,
+            SCRATCH_MEDIUM => &mut self.medium,
+            SCRATCH_CHUNK => &mut self.large,
+            _ => unreachable!("invalid scratch chunk size {size}"),
+        }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
+        let (thing, _) = self.bucket(size).pop()?;
         self.bytes -= size;
-        Some(self.kept.remove(at).0)
+        Some(thing)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
@@ -3797,8 +3823,47 @@ impl<T> Spare<T> {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size, now));
+        self.bucket(size).push((thing, now));
         None
+    }
+
+    fn trim_cold(
+        &mut self,
+        now: u64,
+        matches_heap: impl Fn(&T) -> bool,
+        keep: u64,
+        max_bytes: u64,
+        max_count: usize,
+        idle_ms: u64,
+    ) -> (Vec<T>, u64) {
+        let buckets = [
+            (SCRATCH_CHUNK, &mut self.large),
+            (SCRATCH_MEDIUM, &mut self.medium),
+            (SCRATCH_FIRST, &mut self.small),
+        ];
+        let heap_bytes = buckets.iter().map(|(size, bucket)| {
+            bucket.iter().filter(|(item, _)| matches_heap(item)).count() as u64 * size
+        }).sum::<u64>();
+        let mut allowance = heap_bytes.saturating_sub(keep).min(max_bytes);
+        let initial = allowance;
+        let mut freed = Vec::new();
+        // Try large buffers first: at most max_count driver objects per pass.
+        for (size, bucket) in buckets {
+            let mut remaining = max_count - freed.len();
+            for (item, _) in bucket.extract_if(.., |(item, since)| {
+                if remaining == 0 || size > allowance || now.saturating_sub(*since) < idle_ms || !matches_heap(item) {
+                    return false;
+                }
+                remaining -= 1;
+                allowance -= size;
+                true
+            }) {
+                freed.push(item);
+            }
+        }
+        let bytes = initial - allowance;
+        self.bytes -= bytes;
+        (freed, bytes)
     }
 }
 
@@ -3808,46 +3873,105 @@ static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 /// Return cold list scratch under budget pressure. These chunks have already
 /// been returned by lists that finished on the GPU. Keep a warm reserve.
 pub(crate) fn trim_card_list_scratch() {
-    const RELEASE_PER_PASS: u64 = 16 << 20;
-    const CHUNKS_PER_PASS: usize = 4;
-    const KEEP: u64 = 16 << 20;
-    const IDLE_MS: u64 = 2_000;
-    let now = now_ms();
-    let mut freed = Vec::new();
-    let mut bytes = 0;
-    let mut count = 0;
-    {
+    trim_list_scratch(true, 2_000);
+}
+
+pub(crate) fn trim_system_list_scratch() {
+    if amd_scratch_policy() {
+        trim_list_scratch(false, 5_000);
+    }
+}
+
+/// Queried only by maintenance. On Radeon, trim early against the existing
+/// DXGI target instead of waiting for usage to cross the full budget.
+pub(crate) fn amd_scratch_policy() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(host) = host() else { return false };
+    *ENABLED.get_or_init(|| host.is_amd() && std::env::var("LARP_AMD_SCRATCH_TRIM").as_deref() != Ok("0"))
+}
+
+fn trim_list_scratch(card: bool, idle_ms: u64) {
+    let (freed, bytes) = {
         let Ok(mut spare) = SPARE.try_lock() else { return };
-        let card_bytes: u64 = spare.kept.iter().filter(|(chunk, _, _)| chunk.card).map(|(_, size, _)| *size).sum();
-        let allowance = card_bytes.saturating_sub(KEEP).min(RELEASE_PER_PASS);
-        for (chunk, _, _) in spare.kept.extract_if(.., |(chunk, size, since)| {
-            if count < CHUNKS_PER_PASS && chunk.card
-                && *size <= allowance - bytes && now.saturating_sub(*since) >= IDLE_MS
-            {
-                bytes += *size;
-                count += 1;
-                true
-            } else {
-                false
-            }
-        }) {
-            freed.push(chunk);
-        }
-        spare.bytes -= bytes;
+        let (freed, bytes) = spare.trim_cold(now_ms(), |chunk| chunk.card == card, 16 << 20, 16 << 20, 4, idle_ms);
+        let count = freed.len() as u64;
         if count != 0 {
             ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-            ALIVE[3].fetch_sub(count as u64, Ordering::Relaxed);
-            ALIVE[1].fetch_sub(count as u64, Ordering::Relaxed);
+            ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(count, Ordering::Relaxed);
             ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
         }
-    }
+        (freed, bytes)
+    };
     if !freed.is_empty() {
-        tracing::info!(bytes, "released idle command-list scratch on the card");
-        if let Some(tx) = reaper_tx() {
-            // No system RAM is held. A full or unavailable worker falls back
-            // to dropping at most this one small batch, outside the pool lock.
-            let _ = tx.try_send((0, vec![(0, 0, Box::new(freed))]));
+        tracing::debug!(bytes, card, "released idle command-list scratch");
+        if card {
+            if let Some(tx) = reaper_tx() {
+                let _ = tx.try_send((0, vec![(0, 0, Box::new(freed))]));
+            }
+        } else {
+            reap_now(bytes as usize, freed);
         }
+    }
+}
+
+#[cfg(test)]
+mod scratch_spare_tests {
+    use super::*;
+
+    #[test]
+    fn reuses_exact_size_and_latest_buffer() {
+        let mut spare = Spare::new();
+        assert_eq!(spare.give(1, SCRATCH_FIRST, SPARE_MOST, 0), None);
+        assert_eq!(spare.give(2, SCRATCH_CHUNK, SPARE_MOST, 1), None);
+        assert_eq!(spare.give(3, SCRATCH_FIRST, SPARE_MOST, 2), None);
+        assert_eq!(spare.take(SCRATCH_FIRST), Some(3));
+        assert_eq!(spare.take(SCRATCH_FIRST), Some(1));
+        assert_eq!(spare.take(SCRATCH_FIRST), None);
+        assert_eq!(spare.bytes, SCRATCH_CHUNK);
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(2));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn first_request_uses_the_medium_bin_only_on_amd_and_within_its_capacity() {
+        assert_eq!(first_chunk_size(SCRATCH_FIRST, true), SCRATCH_FIRST);
+        assert_eq!(first_chunk_size(SCRATCH_FIRST + 16, true), SCRATCH_MEDIUM);
+        assert_eq!(first_chunk_size(SCRATCH_MEDIUM, true), SCRATCH_MEDIUM);
+        assert_eq!(first_chunk_size(SCRATCH_MEDIUM + 16, true), SCRATCH_CHUNK);
+        assert_eq!(first_chunk_size(SCRATCH_FIRST + 16, false), SCRATCH_CHUNK);
+        let mut spare = Spare::new();
+        spare.give(1, SCRATCH_FIRST, SPARE_MOST, 0);
+        spare.give(2, SCRATCH_MEDIUM, SPARE_MOST, 0);
+        spare.give(3, SCRATCH_CHUNK, SPARE_MOST, 0);
+        let (freed, bytes) = spare.trim_cold(1_000, |_| true, SCRATCH_FIRST, SCRATCH_MEDIUM, 1, 1);
+        assert_eq!((freed, bytes), (vec![2], SCRATCH_MEDIUM));
+        assert_eq!(spare.take(SCRATCH_MEDIUM), None);
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(3));
+        assert_eq!(spare.take(SCRATCH_FIRST), Some(1));
+    }
+
+    #[test]
+    fn trim_respects_heap_age_reserve_and_pass_limit() {
+        let mut spare = Spare::new();
+        spare.give((false, 0), SCRATCH_CHUNK, SPARE_MOST, 0);
+        spare.give((true, 1), SCRATCH_CHUNK, SPARE_MOST, 0);
+        spare.give((true, 2), SCRATCH_CHUNK, SPARE_MOST, 0);
+        spare.give((true, 3), SCRATCH_CHUNK, SPARE_MOST, 1_900);
+        spare.give((true, 4), SCRATCH_FIRST, SPARE_MOST, 0);
+        let (freed, bytes) = spare.trim_cold(2_000, |chunk| chunk.0, SCRATCH_CHUNK, SCRATCH_CHUNK, 2, 1_000);
+        assert_eq!(freed, [(true, 1)]);
+        assert_eq!(bytes, SCRATCH_CHUNK);
+        assert_eq!(spare.bytes, 3 * SCRATCH_CHUNK + SCRATCH_FIRST);
+
+        let (freed, bytes) = spare.trim_cold(2_000, |chunk| chunk.0, 2 * SCRATCH_CHUNK, SCRATCH_CHUNK, 2, 1_000);
+        assert_eq!(freed, [(true, 4)]);
+        assert_eq!(bytes, SCRATCH_FIRST);
+        let (freed, _) = spare.trim_cold(2_000, |chunk| chunk.0, SCRATCH_CHUNK, SCRATCH_CHUNK, 0, 1_000);
+        assert!(freed.is_empty());
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some((true, 3)));
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some((true, 2)));
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some((false, 0)));
     }
 }
 
@@ -3874,10 +3998,22 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     })
 }
 
+/// Keep command lists that request 256 KiB–1 MiB upfront from taking a
+/// mostly empty 4 MiB buffer. On subsequent growth keep the existing policy.
+fn first_chunk_size(len: u64, amd: bool) -> u64 {
+    if len <= SCRATCH_FIRST {
+        SCRATCH_FIRST
+    } else if amd && len <= SCRATCH_MEDIUM {
+        SCRATCH_MEDIUM
+    } else {
+        SCRATCH_CHUNK
+    }
+}
+
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
-fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
@@ -3885,7 +4021,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let now = now_ms();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
+        for (chunk, size) in chunks.drain(..) {
             match spare.give(chunk, size, SPARE_MOST, now) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
@@ -13083,7 +13219,10 @@ impl HostList {
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
-            give_chunks(std::mem::take(&mut scratch.chunks));
+            give_chunks(&mut scratch.chunks);
+            if scratch.chunks.capacity() > SCRATCH_DESCRIPTOR_RESERVE {
+                scratch.chunks = Vec::new();
+            }
         }
     }
 
@@ -14113,12 +14252,19 @@ impl HostList {
             at = 0;
         }
         if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
+            let size = if s.chunks.is_empty() {
+                static MEDIUM_ON_AMD: OnceLock<bool> = OnceLock::new();
+                let amd = len > SCRATCH_FIRST && len <= SCRATCH_MEDIUM
+                    && *MEDIUM_ON_AMD.get_or_init(|| host.is_amd());
+                first_chunk_size(len, amd)
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let (chunk, size) = match take_chunk(host, size) {
+                Some(chunk) => (chunk, size),
+                None if size == SCRATCH_MEDIUM => (take_chunk(host, SCRATCH_CHUNK)?, SCRATCH_CHUNK),
+                None => return None,
+            };
             s.chunks.push((chunk, size));
             s.used = 0;
             at = 0;
@@ -15935,7 +16081,6 @@ impl Meter {
         }
         self.plots.frame();
         crate::list::thin_frame(now);
-        crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -16897,7 +17042,9 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::dlssfg::trace_regular_present(result.0);
-    crate::overlay::perf::presented();
+    if crate::overlay::perf::counting() {
+        crate::overlay::perf::presented(result.0, crate::xefg::presents());
+    }
     if result.0 == 0 {
         return;
     }

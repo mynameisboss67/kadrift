@@ -1119,7 +1119,7 @@ mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place_corner((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset + super::panels::below_small(height)),
+            Place::Top => ((width - f.Width) / 2, inset + super::panels::below_corner((width,height),(f.Width,f.Height),inset)),
         };
         Some([x, y])
     }
@@ -1245,7 +1245,7 @@ mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place_corner((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset + super::panels::below_small(height)),
+            Place::Top => ((width - f.Width) / 2, inset + super::panels::below_corner((width,height),(f.Width,f.Height),inset)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

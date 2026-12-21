@@ -20,6 +20,7 @@
 
 mod reset_policy;
 mod extra;
+mod f9_profile;
 mod file;
 mod look;
 mod menu;
@@ -181,6 +182,7 @@ pub(super) fn menu_open() -> bool {
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+    if !open { larp_gpu::overlay::perf::dashboard_visible(false); }
 }
 
 /// Opens the menu at the benchmark's tab with `note` shown: a recording or a run has ended
@@ -576,7 +578,9 @@ fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
     text.lines()
         .filter_map(|l| {
             let (k, v) = l.split_once('=')?;
-            Some((k.trim().to_owned(), v.trim().to_owned()))
+            let k=k.trim();
+            let v=if k=="perf_overlay"{v.split([';', '#']).next().unwrap_or("")}else{v};
+            Some((k.to_owned(), v.trim().to_owned()))
         })
         .filter(|(k, v)| !k.is_empty() && !v.is_empty())
         .collect()
@@ -705,8 +709,11 @@ pub fn console_from_command_line(given: bool) {
 
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    save_bytes(path,text.as_bytes())
+}
+fn save_bytes(path:&Path, bytes:&[u8])->std::io::Result<()> {
     let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
+    std::fs::write(&new, bytes)?;
     std::fs::rename(&new, path)
 }
 
@@ -736,7 +743,36 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+// F9 input can be polled by a thread holding renderer locks. Never take the
+// settings lock or do file I/O there. One bounded notification coalesces keys;
+// the writer reads the latest size under the same settings lock used by F10.
+static F9_DIRTY: AtomicBool = AtomicBool::new(false);
+fn queue_f9(_size: larp_gpu::overlay::perf::Size) {
+    use std::sync::mpsc::{SyncSender,sync_channel};
+    static WRITER: OnceLock<SyncSender<()>> = OnceLock::new();
+    F9_DIRTY.store(true,Ordering::Release);
+    let tx=WRITER.get_or_init(||{
+        let (tx,rx)=sync_channel(1);
+        let spawn=std::thread::Builder::new().name("kadrift-f9-profile".into()).spawn(move||{
+            while rx.recv().is_ok(){ flush_f9(); }
+        });
+        if let Err(e)=spawn {tracing::warn!(%e,"F9 writer unavailable; will retry on normal exit");}
+        tx
+    });
+    let _=tx.try_send(());
+}
+fn save_pending_f9(s:&mut State) {
+    if F9_DIRTY.swap(false,Ordering::AcqRel) {
+        menu::save_perf(s,larp_gpu::overlay::perf::size().token());
+    }
+}
+/// Finish a pending explicit press at a normal exit, not a periodic disk write.
+pub(crate) fn flush_f9() {
+    // Always take the lock: a writer may have cleared DIRTY and still be saving.
+    if let Some(s)=state().as_mut(){ save_pending_f9(s); }
+}
 pub fn load(path: PathBuf) {
+    larp_gpu::overlay::perf::on_size_key(queue_f9);
     let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1250,10 +1286,12 @@ pub unsafe fn asking(manager: usize) {
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let mut live_frame_rate: Option<Option<u32>> = None;
+    let mut render_reset = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
+        render_reset |= o.def.when == When::Reset && o.running != pick;
         o.running = pick;
         if o.def.target.in_block()
             && let Some(v) = effective_block_value(
@@ -1291,6 +1329,9 @@ pub unsafe fn asking(manager: usize) {
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
         set(manager, block as usize)
     };
+    if render_reset && changed & 1 != 0 {
+        larp_gpu::cardmem::graphics_settings_changed();
+    }
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
     println!(

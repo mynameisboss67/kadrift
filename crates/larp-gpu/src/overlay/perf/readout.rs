@@ -33,6 +33,16 @@ impl VideoMemory {
         sample
     }
 
+    /// Caption already says “used / budget”; keep the values short in both themes.
+    pub(crate) fn used_budget(self) -> String {
+        match (self.local_used,self.dxgi_budget) {
+            (Some(used),Some(budget))=>{
+                let dot=if larp_core::i18n::language()=="ru" {','}else{'.'};
+                format!("{} / {} {}",gib(used,dot),gib(budget,dot),larp_core::i18n::text("perf.gib"))
+            }
+            _=>UNKNOWN.into(),
+        }
+    }
     pub(crate) fn compact(self) -> String {
         self.compact_in(larp_core::i18n::language())
     }
@@ -92,14 +102,17 @@ pub fn queue_percent(value: Option<f32>) -> String {
 /// Replace the sample as a whole; readers cannot combine figures from different
 /// budgets. A failed next query replaces the previous reading, including its target.
 #[derive(Default)]
-pub(crate) struct Latest(Mutex<VideoMemory>);
+pub(crate) struct Latest(Mutex<Option<(std::time::Instant,VideoMemory)>>);
 
 impl Latest {
     pub(crate) fn set(&self, sample: VideoMemory) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = sample;
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(),sample));
     }
     pub(crate) fn get(&self) -> VideoMemory {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        // An old sample from before a pause or hidden session is not the current budget.
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .filter(|(at,_)|at.elapsed()<std::time::Duration::from_secs(3))
+            .map_or_else(VideoMemory::default,|(_,v)|*v)
     }
 }
 

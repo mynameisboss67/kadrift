@@ -22,14 +22,14 @@
 //! record and checks its magic, key, path and CRC before it is served; one
 //! that fails is dropped from the index and decoded again.
 //!
-//! Entries are written by one thread from a queue of up to 256 MiB by
-//! default. LARP_DSTORAGE_WRITE_QUEUE_MB lowers only its decoded payload
+//! Entries are written by one thread from a queue of up to 256 MiB, or 64 MiB
+//! on hosts with 16 GiB of RAM or less. LARP_DSTORAGE_WRITE_QUEUE_MB sets its decoded payload
 //! budget; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! (4 GiB by default).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -61,7 +61,7 @@ const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
-const DEFAULT_CAP_GB: u64 = 256;
+const DEFAULT_CAP_GB: u64 = 4;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -134,6 +134,7 @@ struct Store {
     cap: u64,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
+    pending: Mutex<HashSet<Key, BuildHasherDefault<KeyHasher>>>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -144,6 +145,7 @@ impl Store {
             data: dir.join("data.bin"),
             cap,
             index: RwLock::new(IndexMap::default()),
+            pending: Mutex::new(HashSet::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }
@@ -381,19 +383,20 @@ fn append_entry(
     if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
         return Ok(WriteOutcome::Duplicate);
     }
-    let bytes = entry.bytes.0.as_slice();
+    let bytes = entry.bytes.bytes.as_slice();
     let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
         return Ok(WriteOutcome::Oversized);
     };
-    let loc = Loc {
+    let mut loc = Loc {
         offset: files.data_end,
         path_len,
         len,
-        crc: zlib_rs::crc32::crc32(0, bytes),
+        crc: 0,
     };
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
     }
+    loc.crc = zlib_rs::crc32::crc32(0, bytes);
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
@@ -442,6 +445,8 @@ fn append_entry(
 /// first, then its index record, then makes it visible. Stops cleanly after
 /// any write error so late-enqueued entries do not overwrite or spam logs.
 fn write(store: &Store, mut files: Files) {
+    static SPACE: larp_gpu::cache_space::CacheSpace = larp_gpu::cache_space::CacheSpace::new();
+    let dir = store.data.parent().expect("decoded cache data has a parent");
     let mut write_buf = Vec::new();
     loop {
         let entry = {
@@ -457,6 +462,10 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         };
+        if !SPACE.can_write(dir) {
+            DROPPED.fetch_add(1, Relaxed);
+            continue;
+        }
         match append_entry(store, &mut files, &entry, &mut write_buf) {
             Ok(WriteOutcome::Stored) => {}
             Ok(WriteOutcome::Duplicate) => {
@@ -651,12 +660,48 @@ enum Unread {
 }
 
 /// Decoded bytes held for the writer, including the entry being written.
-pub(crate) struct Kept(Held<'static>);
+pub(crate) struct Kept {
+    bytes: Held<'static>,
+    _pending: Option<PendingWrite<'static>>,
+}
+
+/// A claim covers the optional payload copy as well as the write. A failed
+/// or abandoned decode can be cached on the next request for the same key.
+struct PendingWrite<'a> {
+    store: &'a Store,
+    key: Key,
+}
+
+impl<'a> PendingWrite<'a> {
+    fn claim(store: &'a Store, key: Key) -> Option<Self> {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.contains(&key) || store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+            return None;
+        }
+        pending.insert(key);
+        Some(Self { store, key })
+    }
+}
+
+impl Drop for PendingWrite<'_> {
+    fn drop(&mut self) {
+        self.store.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+    }
+}
 
 fn writer_queue_limit() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        write_budget::limit(std::env::var("LARP_DSTORAGE_WRITE_QUEUE_MB").ok().as_deref())
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let configured = std::env::var("LARP_DSTORAGE_WRITE_QUEUE_MB").ok();
+        if configured.is_some() { return write_budget::limit(configured.as_deref()); }
+        let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: the OS writes to the sized structure on this thread's stack.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys <= 16 << 30 {
+            64 << 20
+        } else {
+            write_budget::DEFAULT_BYTES
+        }
     })
 }
 
@@ -742,13 +787,18 @@ impl Wanted<'_> {
             OVER_CAP.fetch_add(1, Relaxed);
             return None;
         }
+        let store = STORE.get()?;
+        let Some(pending) = PendingWrite::claim(store, self.key) else {
+            DUPLICATES.fetch_add(1, Relaxed);
+            return None;
+        };
         let Some(copy) = WRITER_BUDGET.copy(bytes, writer_queue_limit()) else {
             // The game already has the decoded bytes. Only this extra copy
             // for a future disk-cache hit is skipped.
             DROPPED.fetch_add(1, Relaxed);
             return None;
         };
-        Some(Kept(copy))
+        Some(Kept { bytes: copy, _pending: Some(pending) })
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
@@ -901,8 +951,21 @@ mod tests {
         Entry {
             key,
             path: file.path.clone(),
-            bytes: Kept(copy),
+            bytes: Kept { bytes: copy, _pending: None },
         }
+    }
+
+    #[test]
+    fn pending_write_releases_after_drop_but_a_published_record_stays_deduplicated() {
+        let store = Store::new(std::path::Path::new("."), 1024);
+        let key = Key([0; KEY]);
+        let first = PendingWrite::claim(&store, key).unwrap();
+        assert!(PendingWrite::claim(&store, key).is_none());
+        drop(first);
+        let next = PendingWrite::claim(&store, key).unwrap();
+        store.index.write().unwrap().insert(key, Loc { offset: 0, path_len: 1, len: 1, crc: 0 });
+        drop(next);
+        assert!(PendingWrite::claim(&store, key).is_none());
     }
 
     #[test]

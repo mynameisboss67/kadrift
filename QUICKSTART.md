@@ -1,11 +1,19 @@
-# Kadrift v3.14 XeSS 5×
+# Kadrift v3.15 · Quick start / Быстрый старт
 
 ## English
 
-Extract the entire Windows x64 archive and run Kadrift.cmd. On first launch, enter the folder containing game_scarlett_master.exe. The package starts with a new profile at %LOCALAPPDATA%\Kadrift-XeSS5x. The preset uses 1920×1080 with FSR Quality and experimental Intel XeSS FG 5×. Use F10 to adjust graphics, the frame generation multiplier and language. F9 shows base and generated-frame FPS. Diagnostics.cmd collects logs separately. Prepare-Shaders.cmd prepares the shader cache.
+1. Extract the entire Windows x64 archive and run Kadrift.cmd. At the first launch, enter or drag in the folder containing your game_scarlett_master.exe.
+2. F10 opens graphics, frame pacing, language and controls. The maintainer's starting configuration uses 1080p, FSR Balanced, XeSS 5× and XeLL early input. Tune individual settings for your machine. F10 identifies changes that require restarting.
+3. In F10 → Frame pacing, change the frame generation multiplier or toggle XeLL early input. Restart after changing early input. F9 cycles the performance display and shows base and generated rates separately.
+4. The normal launcher records errors. Use Kadrift.cmd -Mode Diagnostics for frame-time logs, Kadrift.cmd -Mode Prepare for shader preparation, or Kadrift.cmd -CpuExperiment to compare foreground pipeline prioritization.
+5. The public launcher stores settings, saves and cache under %LOCALAPPDATA%\Kadrift-AMD-Response-Profile.
 
 ## Русский
 
-Распакуйте весь архив Windows x64 и запустите Kadrift.cmd. При первом запуске укажите папку с game_scarlett_master.exe. Сборка использует отдельный профиль в %LOCALAPPDATA%\Kadrift-XeSS5x. По умолчанию включены 1920×1080, FSR Quality и экспериментальный Intel XeSS FG 5×. Графика, множитель и язык меняются в F10. F9 показывает базовые FPS и FPS с генерацией. Diagnostics.cmd отдельно собирает логи. Prepare-Shaders.cmd позволяет подготовить кэш шейдеров.
+1. Распакуйте весь архив Windows x64 и откройте Kadrift.cmd. При первом запуске укажите папку со своим game_scarlett_master.exe. Папку можно ввести или перетащить в окно CMD.
+2. Графика, плавность, язык и управление находятся в F10. Стартовый профиль автора использует 1080p, FSR Balanced, XeSS 5× и ранний ввод XeLL. Настройте параметры под свою систему. F10 отмечает изменения, для которых нужно перезапустить игру.
+3. В F10 → Плавность можно поменять множитель генерации и переключить ранний ввод XeLL. Для смены режима XeLL перезапустите игру. F9 переключает панель производительности и отдельно показывает базовые FPS и кадры с генерацией.
+4. Обычный запуск записывает ошибки. Для замера времени кадров используйте Kadrift.cmd -Mode Diagnostics, для подготовки шейдеров — Kadrift.cmd -Mode Prepare, для сравнения планирования конвейеров — Kadrift.cmd -CpuExperiment.
+5. Публичный запуск хранит настройки, сохранения и кэш в %LOCALAPPDATA%\Kadrift-AMD-Response-Profile.
 
-[Changes and test notes](RELEASE-NOTES.md) · [Credits and upstreams](CREDITS.md)
+[Release notes](RELEASE-NOTES.md) · [License](LICENSE)

@@ -91,6 +91,9 @@ fn round3_clock_mark(origin: Instant) {
 
 /// A title frame was presented at `now`, `interval` after the one before.
 pub(crate) fn note(now: std::time::Instant, interval: std::time::Duration) {
+    // Same title present and timestamp for F9 and an explicitly requested CSV.
+    // F9 never opens the file or enables recording.
+    crate::overlay::perf::frame(now, interval);
     let Some(log) = log() else { return };
     let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
     let started = *log.started.get_or_insert(now - interval);

@@ -80,6 +80,7 @@ mod fgcar;
 pub mod fgrecord;
 pub mod xess;
 mod xepacing;
+mod present_timer;
 mod xeunlock;
 mod fg_policy;
 pub mod xefg;
@@ -143,6 +144,7 @@ mod renderopt;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+pub mod cache_space;
 pub use larp_pipeline::log_shader_profile;
 #[cfg(test)]
 mod shader_manifest;

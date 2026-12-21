@@ -57,6 +57,18 @@ pub(crate) fn stream_pressure() -> bool {
 }
 
 static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SETTINGS_TRIM_FROM: AtomicU64 = AtomicU64::new(0);
+
+/// A live graphics change can leave spare storage from its earlier settings.
+/// Let pending frames finish before accelerating the regular idle trims.
+pub fn graphics_settings_changed() {
+    SETTINGS_TRIM_FROM.fetch_max(crate::host::now_ms().saturating_add(2_000), Relaxed);
+}
+
+pub(crate) fn settings_trim_active() -> bool {
+    let from = SETTINGS_TRIM_FROM.load(Relaxed);
+    from != 0 && (from..from.saturating_add(15_000)).contains(&crate::host::now_ms())
+}
 
 /// Already sampled with hysteresis by the pager. Never query Windows per read.
 pub fn stream_low_ram() -> bool {
@@ -66,7 +78,7 @@ pub fn stream_low_ram() -> bool {
 pub(crate) fn stream_ram_sample(pressed: bool) {
     let low = pressed && stream_pressure();
     LOW_RAM.store(low, Relaxed);
-    if low {
+    if low || settings_trim_active() {
         crate::mips::trim_read_pool();
     }
 }
@@ -206,19 +218,19 @@ struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
-    heaps: u64,
+    texture_bytes: [u64; 2],
     placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, texture_bytes: [0; 2], placed: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+fn look() -> (Option<Figures>, [u64; 2]) {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
-    (l.figures, l.heaps)
+    (l.figures, l.texture_bytes)
 }
 
 fn refresh_look(l: &mut Look) {
@@ -228,7 +240,7 @@ fn refresh_look(l: &mut Look) {
     }
     l.figures = crate::host::host().and_then(|h| h.video_memory())
         .map(|[system, used, ..]| Figures::from_dxgi(system, used));
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.texture_bytes = crate::texheap::bytes().unwrap_or_default();
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -437,7 +449,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card = figures();
+    let (card, [heaps, taken]) = look();
     pressure_profile::observe(card.map(|f| (f.used, f.target())));
     let card_over = card.is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
@@ -481,18 +493,11 @@ pub(crate) fn pressure_tick(frame: u64) {
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = card {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        // The soft budget can use the same snapshot as the DXGI sample.
+        // Actual heap growth still checks the current allocation counts.
+        let room = heaps.saturating_sub(taken).saturating_sub(crate::texheap::block());
+        crate::pager::elastic_tick(f.used, room, f.target());
     }
-}
-
-/// Free space in the texture heaps the pool's next textures are placed in,
-/// less one heap (the allocator keeps one empty): room under the card's
-/// target for the elastic budget (`crate::pager`).
-/// (LarpCity PR #5691.)
-fn texture_heap_room() -> u64 {
-    crate::texheap::bytes().map_or(0, |[heaps, taken]| {
-        heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
-    })
 }
 
 /// Frames between two [`summary`] lines (about half a minute at 30).
@@ -569,7 +574,7 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (Some(f), [at_look, _]) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
     f.used + grown + bytes <= f.target()
 }

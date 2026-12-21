@@ -409,12 +409,14 @@ static MVFG_SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 static MVFG_SHORT_TAIL: AtomicU64 = AtomicU64::new(0);
 static INTEL_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
-fn selection_name() -> &'static str {
+pub(crate) fn selection_name() -> &'static str {
     if crate::xefg::by_variable() { return "XeSS (environment override)"; }
     match ASKED_GENERATOR.load(Relaxed) {
         1 => "DLSS", 2 => "FSR", 3 => "FSR 3", 4 => "FSR 4", 5 => "XeSS", 6 => "MVFG", _ => "Auto",
     }
 }
+
+pub(crate) fn menu_epoch() -> u64 { MENU_INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire) }
 
 fn trace_enabled() -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
@@ -434,9 +436,14 @@ fn note_output(g: Generator) {
 pub(crate) fn amd_generated_callback() {
     note_output(Generator::Fsr);
     if trace_enabled() { AMD_EXTRA.fetch_add(1, Relaxed); }
+    // Called only at the successful tail of AMD's generated-picture callback.
+    if crate::overlay::perf::counting() && running() == Some(Generator::Fsr) && crate::fsrfg::proxy() && crate::fsrfg::fits() {
+        crate::overlay::perf::amd_callback();
+    }
 }
 
 pub(crate) fn trace_xess_result(frames: Option<u32>) {
+    if crate::overlay::perf::counting() { crate::overlay::perf::intel_report(frames); }
     if !trace_enabled() { return; }
     match frames {
         Some(n) => { INTEL_OUTPUT.fetch_add(u64::from(n), Relaxed); }
@@ -773,11 +780,25 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     if generated_each() == 0 && !crate::xefg::wants_inputs() {
         return;
     }
-    let menu_epoch = MENU_INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-    let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
+    record_inputs(list, title_list, d, depth, vectors);
+}
+
+/// FSR has already resolved these resources for its own dispatch on the same list.
+pub(crate) fn dispatched_with_resources(
+    list: &HostList, title_list: This, d: &Dispatched, depth: &ID3D12Resource, vectors: &ID3D12Resource,
+) {
+    if generated_each() == 0 && !crate::xefg::wants_inputs() { return }
+    record_inputs(list, title_list, d, depth, vectors);
+}
+
+fn record_inputs(
+    list: &HostList, title_list: This, d: &Dispatched, depth: &ID3D12Resource, vectors: &ID3D12Resource,
+) {
+    let menu_epoch = MENU_INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
@@ -2707,6 +2728,9 @@ fn present_on(swap_chain: &IDXGISwapChain3, generated_by: Option<Generator>, tra
     crate::host::presented(hr);
     if hr.0 == 0 && let Some(generator) = generated_by {
         note_output(generator);
+        // Accepted generated presents are already part of ordinary output. This
+        // counter supplies activity evidence only; it is never added to FPS.
+        if crate::overlay::perf::counting() { crate::overlay::perf::native_generated(); }
         if generator == Generator::Mvfg && trace_enabled() {
             MVFG_ACCEPTED.fetch_add(1, Relaxed);
         }

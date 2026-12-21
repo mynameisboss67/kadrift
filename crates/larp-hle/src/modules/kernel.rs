@@ -239,6 +239,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::xgamesave::written();
     super::gameinput::shutdown();
+    crate::settings::flush_f9();
     larp_gpu::finish_frame_csv();
     larp_gpu::pipeline::save_pipeline_cache();
     host::exit(code)

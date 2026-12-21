@@ -588,7 +588,12 @@ pub fn menu_choices(exe: &Path) {
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 15] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 16] = [
+        ("xell_early", "KADRIFT_XELL_EARLY", |v| match v {
+            "1" => Some("1"),
+            "0" => Some("0"),
+            _ => None,
+        }),
         ("sun_cascade_shadows", "LARP_R310_SUN_CASCADE_SHADOWS", |v| (v == "0").then_some("0")),
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),

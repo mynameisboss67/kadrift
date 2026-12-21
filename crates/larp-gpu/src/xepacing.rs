@@ -306,8 +306,18 @@ fn slot_target(burst_qpc: i64, interval_qpc: i64, index: u64, count: u64, now_qp
 fn wait_until(freq: i64, target_qpc: i64) {
     let mut now = now_qpc();
     let yield_below = qpc_from_ns(freq, 200_000);
+    let timer_floor = qpc_from_ns(freq, 950_000);
+    let mut timer_available = freq > 0;
     while now < target_qpc {
-        if target_qpc - now > yield_below {
+        let remaining = target_qpc - now;
+        if timer_available && remaining >= timer_floor {
+            timer_available = crate::present_timer::sleep(ns_from_qpc(freq, remaining));
+            if timer_available {
+                now = now_qpc();
+                continue;
+            }
+        }
+        if remaining > yield_below {
             std::thread::yield_now();
         } else {
             std::hint::spin_loop();

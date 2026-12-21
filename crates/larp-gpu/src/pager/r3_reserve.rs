@@ -56,6 +56,9 @@ pub(super) fn kick(work: fn(Option<u64>, bool)) {
                         last_log = Some(now);
                     }
                     work(crate::host::available_physical_ram(), log);
+                    if PRESSURED.load(Relaxed) || crate::cardmem::settings_trim_active() {
+                        crate::host::trim_system_list_scratch();
+                    }
                     // The callback has released STATE. Only touch idle read
                     // blocks here, never while holding the pager lock.
                     crate::cardmem::stream_ram_sample(PRESSURED.load(Relaxed));

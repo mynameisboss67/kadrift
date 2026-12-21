@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::key::Manifest;
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
@@ -640,9 +640,14 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        static SPACE: crate::cache_space::CacheSpace = crate::cache_space::CacheSpace::new();
+        let path = if DIR.get().is_none_or(|dir| SPACE.can_write(dir)) {
+            cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?
+        } else {
+            let path = cache.path_for(&CacheKey::new(&converter, &input));
+            if !path.is_file() { break }
+            path
+        };
         let bytes = {
             let _zone = larp_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok()

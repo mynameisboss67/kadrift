@@ -75,10 +75,9 @@ fn entry(section: &'static str, key: &str, value: impl Into<String>) -> Entry {
     Entry { section, key: key.to_owned(), value: value.into() }
 }
 
-/// Start options of the menu that are an action or what shows right now, not
-/// a value the file keeps (the preset's two options are exported themselves).
+/// The panel display state follows the current F9 view.
 fn not_kept(key: &str) -> bool {
-    matches!(key, "graphics_preset" | "panel_shown")
+    key == "panel_shown"
 }
 
 /// What the F10 menu has now, as entries, every excluded key left out.

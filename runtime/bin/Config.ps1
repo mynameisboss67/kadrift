@@ -3,7 +3,7 @@
 function Get-KtoStatePath([string]$Override) {
     if ($Override) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Override) }
     $appData = [Environment]::GetFolderPath('LocalApplicationData')
-    return Join-Path $appData 'Kadrift-XeSS5x'
+    return Join-Path $appData 'Kadrift-AMD-Response-Profile'
 }
 
 function Read-KtoGameDirectory([string]$StatePath) {

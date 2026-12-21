@@ -21,6 +21,7 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -110,7 +111,7 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+static FREE: Mutex<[VecDeque<(Arc<Pooled>, u64)>; 3]> = Mutex::new([const { VecDeque::new() }; 3]);
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -122,7 +123,27 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push_back((pooled, crate::queue::presented()));
+}
+
+/// Reset retains the driver's command memory. Drop cold allocators only
+/// after every recorded list has returned its lease, keeping a warm reserve.
+pub(crate) fn trim_cold() {
+    let frame = crate::queue::presented();
+    let mut retired = smallvec::SmallVec::<[Arc<Pooled>; 4]>::new();
+    if let Ok(mut free) = FREE.try_lock() {
+        for (pool, reserve) in free.iter_mut().zip([16, 8, 8]) {
+            while retired.len() < 4 && pool.len() > reserve
+                && pool.front().is_some_and(|(_, returned)| frame.saturating_sub(*returned) >= 180)
+            {
+                if let Some((allocator, _)) = pool.pop_front() { retired.push(allocator); }
+            }
+        }
+    }
+    if !retired.is_empty() {
+        tracing::debug!(count = retired.len(), "retiring cold command allocators under memory pressure");
+        crate::host::reap_now(0, retired);
+    }
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -240,9 +261,9 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop_back();
     let pooled = match kept {
-        Some(p) => p,
+        Some((p, _)) => p,
         None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
@@ -316,7 +337,7 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(VecDeque::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",

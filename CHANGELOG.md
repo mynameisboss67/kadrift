@@ -1,3 +1,15 @@
+# Kadrift v3.15
+
+- Adjusted mouse packet delivery across camera blends so each camera consumes a packet once per game tick. XeLL early input is the default with active XeSS frame generation. It can be changed in F10 and takes effect on restart.
+- First-run settings use 1080p, FSR Balanced and XeSS 5×. F10 provides individual graphics settings, profile import and export, and the green F9 overlay reports base and generated rates separately.
+- Reuse FSR depth and motion bindings, query texture allocator statistics once for the frame budget, and retire cold D3D12 command allocators when VRAM is under pressure.
+- Deduplicate pending decoded-block writes in DirectStorage. Limit the optional in-memory write backlog to 64 MiB on systems with up to 16 GiB RAM. Keep the 4 GiB disk cache cap and low-disk-space safeguards.
+- Temporarily accelerate cleanup of idle CPU and GPU allocations after live settings changes that affect the renderer. GPU work keeps its resources until release is safe.
+- The optional -CpuExperiment switch reserves a worker for urgent pipelines and limits background pipeline creation to one worker after the known pipelines are ready.
+- On the test PC with a Core i3-12100F and Radeon RX 6600 XT, the maintainer observed approximately 300–500 MB lower VRAM usage in selected scenes and about 100 MB lower RAM usage on average across informal comparisons. The mouse response and performance observations depend on the scene and system.
+
+See [Quick start](QUICKSTART.md) and [Credits](CREDITS.md).
+
 # Kadrift 3.13
 
 Based on LARP-AMD amd-4.7.4, commit `b6f894917840c34f46832ac6b3f46abc65f25790`. See [credits](CREDITS.md).

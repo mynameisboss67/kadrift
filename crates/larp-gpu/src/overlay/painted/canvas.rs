@@ -59,6 +59,13 @@ impl Canvas {
         }
     }
 
+    /// Reference rectangles for F9. Coordinates arrive already scaled.
+    pub fn rect(&mut self, x:f32, y:f32, w:f32, h:f32, color:[u8;3], alpha:f32) {
+        let (x0,y0)=(x.round().max(0.) as u32,y.round().max(0.) as u32);
+        let (x1,y1)=(((x+w).round().max(0.) as u32).min(self.w),((y+h).round().max(0.) as u32).min(self.h));
+        for yy in y0..y1 { for xx in x0..x1 {self.put(xx as i32,yy as i32,color,alpha);} }
+    }
+
     /// `color` at `alpha` over what is there, at one pixel.
     fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || alpha <= 0.0 {
@@ -89,7 +96,7 @@ impl Canvas {
         text: &str,
     ) -> f32 {
         // (Bahnschrift's condensed figures look smaller than Verdana's labels at one size.)
-        let size = if weight >= 600 && size <= 18.0 * self.k {
+        let size = if self.face != Face::Ui && weight >= 600 && size <= 18.0 * self.k {
             size * FIGURES
         } else {
             size
@@ -98,7 +105,7 @@ impl Canvas {
             let mut g = g.borrow_mut();
             let g = g.get_or_insert_with(Gdi::new);
             // (As the settings menu: figures and headings in Bahnschrift, the rest in Verdana.)
-            g.choose(if weight >= 600 {
+            g.choose(if self.face != Face::Ui && weight >= 600 {
                 Face::Names
             } else {
                 self.face
@@ -113,7 +120,7 @@ impl Canvas {
         }
         .round() as i32;
         // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
-        let lower = if narrow_here(if weight >= 600 {
+        let lower = if narrow_here(if self.face != Face::Ui && weight >= 600 {
             Face::Names
         } else {
             self.face
@@ -368,7 +375,7 @@ impl Gdi {
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
             let places =
-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
+                (tabular(weight, &wide)).then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }

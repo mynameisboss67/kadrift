@@ -208,6 +208,18 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
+/// Only an explicit F9/F10 selection changes this key. Other attributes,
+/// comments and line endings survive; never replace an unreadable profile.
+pub(super) fn save_perf(s:&mut State, token:&str) {
+    if !matches!(token,"0"|"mini"|"1") {return;}
+    let path=super::menu_path(&s.path);
+    if let Err(e)=super::f9_profile::save_view(&path,token) {
+        tracing::warn!(%e,"F9: view could not be saved; previous profile left unchanged");return;
+    }
+    // Other live F10 edits use this cache. Include their latest on-disk values.
+    s.menu.values=Some(super::menu_values(&s.path));
+}
+
 /// Whether the classic panel is shown: it is unless the menu file asks for the new look.
 pub(super) fn classic(s: &State) -> bool {
     value(s, "style").as_deref() != Some("new")
@@ -936,6 +948,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
+            if w == When::Reset || matches!(def.target, Target::FrameGeneration | Target::FrameGenerator | Target::TextureDetail) {
+                larp_gpu::cardmem::graphics_settings_changed();
+            }
             if w == When::Now {
                 "at once, by the layer"
             } else {
@@ -1357,6 +1372,7 @@ fn show(s: &State) {
 
 /// The classic panel for the menu as it stands.
 fn show_classic(s: &State) {
+    larp_gpu::overlay::perf::dashboard_visible(false);
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         show_controls(s);

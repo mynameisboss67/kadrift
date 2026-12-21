@@ -472,7 +472,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         keys.retain(|k| k.virtual_key != F8);
     }
     // (The panel also reads the key itself now and then, for when the title does not poll.)
-    larp_gpu::overlay::perf::key(f9);
+    larp_gpu::overlay::perf::key(f9 && !ctrl);
     keys.retain(|k| k.virtual_key != F9);
     keys
 }

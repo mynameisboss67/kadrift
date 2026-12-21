@@ -5,15 +5,47 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-/// A part of the panels that can be hidden.
+/// Independently visible sections of the expanded HUD, in both appearances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// The frame time and the 1 % low after the rate (small).
-    SmallDetail = 0,
+    Graph,
+    Memory,
+    Resolutions,
+    Queue,
 }
 
-/// Each part's start variable and key in the menu's file.
-pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")];
+/// Sections are enabled by default, including in an existing profile without these keys.
+pub const PARTS: [Part; 4] = [Part::Graph, Part::Memory, Part::Resolutions, Part::Queue];
+
+impl Part {
+    /// The F10 start option and key in the menu settings.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Graph => "panel_graph",
+            Self::Memory => "panel_memory",
+            Self::Resolutions => "panel_resolutions",
+            Self::Queue => "panel_queue",
+        }
+    }
+
+    /// The initial override, set by the launcher or inherited by the process.
+    pub const fn variable(self) -> &'static str {
+        match self {
+            Self::Graph => "LARP_PANEL_GRAPH",
+            Self::Memory => "LARP_PANEL_MEMORY",
+            Self::Resolutions => "LARP_PANEL_RESOLUTIONS",
+            Self::Queue => "LARP_PANEL_QUEUE",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        PARTS.into_iter().find(|part| part.key() == key)
+    }
+
+    const fn mask(self) -> u32 {
+        1 << self as u32
+    }
+}
 
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
@@ -50,6 +82,11 @@ pub fn background() -> [[f32; 3]; 4] {
     }
     COLOURS[usize::from(i).min(COLOURS.len() - 1)].1
 }
+/// The default F10 “black” leaves the signature Standard/Studio ink alone.
+pub(super) fn f9_tint()->Option<[[f32;3];4]> {
+    let c=background();
+    (c!=COLOURS[0].1).then_some(c)
+}
 
 
 fn var(key: &str) -> Option<String> {
@@ -66,11 +103,30 @@ fn corner_of(value: &str) -> u8 {
 }
 
 fn opacity_of(value: &str) -> u8 {
-    value.trim().parse::<u32>().map_or(50, |p| p.min(100) as u8)
+    value.trim().parse::<u32>().map_or(75, |p| p.min(100) as u8)
 }
 
-fn off(value: &str) -> bool {
-    matches!(value.trim(), "0" | "off" | "false")
+fn parse_enabled(value: &str) -> Option<bool> {
+    let value = value.trim();
+    if ["0", "off", "false"].iter().any(|token| value.eq_ignore_ascii_case(token)) {
+        Some(false)
+    } else if ["1", "on", "true"].iter().any(|token| value.eq_ignore_ascii_case(token)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Translate a saved F10 value to a startup override. Missing/invalid/default-on
+/// values need no override; the HUD starts with all its sections visible.
+pub fn startup_visibility(value: &str) -> Option<&'static str> {
+    (parse_enabled(value) == Some(false)).then_some("0")
+}
+
+fn startup_hidden(mut wanted: impl FnMut(Part) -> Option<bool>) -> u32 {
+    PARTS.into_iter()
+        .filter(|&part| wanted(part) == Some(false))
+        .fold(0, |mask, part| mask | part.mask())
 }
 
 fn hidden() -> u32 {
@@ -78,17 +134,29 @@ fn hidden() -> u32 {
     if h != UNREAD {
         return h;
     }
-    let read = PARTS.iter().fold(0, |acc, (part, key)| match var(key) {
-        Some(v) if off(&v) => acc | 1 << *part as u32,
-        _ => acc,
-    });
+    let read = startup_hidden(|part| std::env::var(part.variable()).ok().as_deref().and_then(parse_enabled));
     let _ = HIDDEN.compare_exchange(UNREAD, read, Ordering::AcqRel, Ordering::Acquire);
     HIDDEN.load(Ordering::Acquire)
 }
 
-/// Whether `part` shows.
-pub fn shows(part: Part) -> bool {
-    hidden() & 1 << part as u32 == 0
+/// Whether the expanded panel includes this section.
+pub fn enabled(part: Part) -> bool {
+    hidden() & part.mask() == 0
+}
+
+/// Change one live section without resetting any other preference.
+pub fn set_enabled(part: Part, show: bool) {
+    // Read startup before changing a bit. fetch_{and,or} preserve simultaneous
+    // changes to other sections instead of racing a one-shot compare_exchange.
+    let _ = hidden();
+    let before = if show {
+        HIDDEN.fetch_and(!part.mask(), Ordering::AcqRel)
+    } else {
+        HIDDEN.fetch_or(part.mask(), Ordering::AcqRel)
+    };
+    if (before & part.mask() == 0) != show {
+        super::perf::redraw();
+    }
 }
 
 /// The corner: whether it is on the right, and whether at the bottom.
@@ -105,7 +173,7 @@ pub fn sides() -> (bool, bool) {
 pub fn opacity() -> f32 {
     let mut p = OPACITY.load(Ordering::Relaxed);
     if p == u8::MAX {
-        p = var("panel_opacity").map_or(50, |v| opacity_of(&v));
+        p = var("panel_opacity").map_or(75, |v| opacity_of(&v));
         OPACITY.store(p, Ordering::Relaxed);
     }
     f32::from(p) / 100.0
@@ -137,32 +205,32 @@ pub fn set(key: &str, value: &str) -> bool {
         "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Relaxed),
         "panel_color" => COLOUR.store(COLOURS.iter().position(|c| c.0 == value.trim()).unwrap_or(0) as u8, Ordering::Relaxed),
         _ => {
-            let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
-            let bit = 1 << part as u32;
-            let now = hidden();
-            let _ = HIDDEN.compare_exchange(now, if off(value) { now | bit } else { now & !bit }, Ordering::AcqRel, Ordering::Acquire);
+            let Some(part) = Part::from_key(key) else { return false };
+            let Some(show) = parse_enabled(value) else { return false };
+            set_enabled(part, show);
+            return true;
         }
     }
+    super::perf::redraw();
     true
 }
 
-/// How far below the top's margin a panel at the middle of the top goes (a notice, the pipelines'
-/// progress): under the small performance panel's line while that shows there, else nothing.
-pub(crate) fn below_small(height: u32) -> u32 {
-    if super::perf::size() != super::perf::Size::Small {
-        return 0;
-    }
-    // The line's height (22 reference units of a screen 941 high) and a gap of 8.
-    (30.0 * (height as f32 / 941.0).max(0.5) * scale()).ceil() as u32
+/// A top-center notice clears a corner panel only if their actual boxes
+/// overlap on a narrow output. A HUD on the bottom never shifts a notice.
+pub(crate) fn below_corner(output:(u32,u32),notice:(u32,u32),inset:u32)->u32 {
+    let shown=super::perf::size();
+    if shown==super::perf::Size::Off || sides().1 {return 0;}
+    let box_=super::painted::picture_size(output,shown==super::perf::Size::Medium);
+    let (x,y)=place_corner(box_,output,inset);
+    let nx=output.0.saturating_sub(notice.0)/2;
+    if nx<x.saturating_add(box_.0) && x<nx.saturating_add(notice.0) {
+        y.saturating_add(box_.1).saturating_add(5).saturating_sub(inset)
+            .min(output.1.saturating_sub(notice.1).saturating_sub(inset))
+    }else{0}
 }
-
-/// Where the corner's picture goes: the small performance panel at the middle of the top,
-/// anything else in the corner ([`place`]).
-pub(crate) fn place_corner(size: (u32, u32), output: (u32, u32), margin: u32) -> (u32, u32) {
-    if super::perf::size() == super::perf::Size::Small {
-        return (output.0.saturating_sub(size.0) / 2, margin.min(output.1.saturating_sub(size.1)));
-    }
-    place(size, output, margin)
+/// Both new vertical F9 faces respect the profile corner, including solid fallback.
+pub(crate) fn place_corner(size:(u32,u32),output:(u32,u32),margin:u32)->(u32,u32) {
+    place(size,output,margin.max((14*output.1).div_ceil(941)))
 }
 
 /// Where a box `(w, h)` goes in an output `(width, height)`: in the corner,

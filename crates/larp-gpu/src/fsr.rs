@@ -103,7 +103,7 @@ const DEPTH_INVERTED: u32 = 1 << 3;
 
 impl DispatchUpscale {
     /// Use the exact parameters recorded for FSR, but keep the title texture
-    /// handles. FG resolves them again when it copies depth and motion.
+    /// handles for state tracking when FG copies depth and motion.
     fn fg_inputs(&self, named: &[This; 7], flags: u32) -> crate::dlssfg::Dispatched {
         crate::dlssfg::Dispatched {
             depth: named[1],
@@ -342,9 +342,35 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         }
     };
     memory("right before the FSR context is made");
-    // SAFETY: the runtime's call with a chain of our descriptions, alive
-    // for the call.
-    let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) } };
+    let result = {
+        let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx);
+        // SAFETY: the title and backend descriptions stay live through both attempts.
+        let first = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+        // Some earlier Radeon drivers enumerate an FSR 4 provider but cannot
+        // create it on the active adapter. A failed override with no context
+        // can safely retry the software upscaler at the same render scale.
+        if context.is_null()
+            && let Some(requested) = override_desc.as_mut()
+            && let Some((fallback, _)) = ffx::versions(ffx::CREATE_UPSCALE)
+                .into_iter()
+                .find(|(id, name)| *id != requested.version_id && name == "3.1.6")
+        {
+            requested.version_id = fallback;
+            // Reattach the same descriptor after the mutable reborrow.
+            if version.is_some() {
+                version_desc.header.next = &mut requested.header;
+                backend.header.next = &mut version_desc.header;
+            } else {
+                backend.header.next = &mut requested.header;
+            }
+            create.header.next = &mut backend.header;
+            tracing::info!(first, "FSR: retrying the context with the FSR 3.1.6 provider");
+            // SAFETY: the retry replaces only the provider descriptor.
+            unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) }
+        } else {
+            first
+        }
+    };
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
@@ -479,10 +505,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
         // The FFX dispatch has seven slots, including absent optional masks.
-        let host = std::array::from_fn::<_, 7, _>(|i| match i {
-            OUTPUT => crate::dlss::output_resource(list, named[i]),
-            _ => crate::dlss::input_resource(list, named[i]),
-        });
+        let mut host = [None; 7];
+        for i in 0..OUTPUT {
+            // Some titles bind one texture to both mask slots. Resolve its
+            // alias and record its input use once, with both FFX slots intact.
+            host[i] = if let Some(prior) = named[..i].iter().position(|&resource| resource == named[i]) {
+                host[prior]
+            } else {
+                crate::dlss::input_resource(list, named[i])
+            };
+        }
+        host[OUTPUT] = crate::dlss::output_resource(list, named[OUTPUT]);
         let shot = crate::visual::tag(0);
         let mut readbacks = shot.as_ref().map(|_| crate::visual::FsrReadbacks::new());
         if let (Some(id), Some(reads)) = (&shot, &mut readbacks)
@@ -575,11 +608,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     slots = %format_args!("{bound:x?}"), ?ffx_states, ?moved, sample = ?shot,
                     "round3.6 FSR inputs (colour depth MV exposure reactive transparency output)");
             }
-            if evaluated == ffx::OK {
+            if evaluated == ffx::OK && let (Some(depth), Some(vectors)) = (host[1], host[2]) {
                 // The host maps shader reads to GENERIC_READ, which also
                 // permits CopyResource. A restored UAV or depth target does
                 // not. Take FG's copies before undoing the transitions.
-                crate::dlssfg::dispatched(list, title_list, &d.fg_inputs(&named, ctx_flags));
+                crate::dlssfg::dispatched_with_resources(list, title_list, &d.fg_inputs(&named, ctx_flags), depth, vectors);
             }
         } else {
             runtime.skipped();

@@ -365,6 +365,7 @@ struct Running {
     xell: Handle,
     id: u32,
     slept: Option<u32>,
+    simulation: Simulation,
     flags: u32,
     enabled: bool,
     tagged: bool,
@@ -455,6 +456,49 @@ impl Meter {
 unsafe impl Send for Running {}
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Simulation {
+    Pending,
+    Started,
+    Ended,
+}
+
+fn early_input() -> bool {
+    static EARLY: OnceLock<bool> = OnceLock::new();
+    *EARLY.get_or_init(|| std::env::var("KADRIFT_XELL_EARLY").map_or(true, |v| v == "1"))
+}
+
+fn early_ready() -> bool {
+    // Keep the established swap-chain pacing through loading and initial presents.
+    early_input() && GENERATED.load(Relaxed) >= 120
+}
+
+/// A game tick takes the current present ID only if rendering has not claimed it.
+pub fn early_tick_begin() -> Option<u32> {
+    if !presents() || !early_ready() || !generating_named() || asked() < 2 { return None }
+    let mut lock = RUNNING.try_lock().ok()?;
+    let r = lock.as_mut()?;
+    if !r.enabled || r.slept == Some(r.id) { return None }
+    let api = api()?;
+    sleep(api, r);
+    // SAFETY: this is the live XeLL context and its current present ID.
+    unsafe { (api.xell_marker)(r.xell, r.id, XELL_SIMULATION_START) };
+    r.simulation = Simulation::Started;
+    static SAID: OnceLock<()> = OnceLock::new();
+    SAID.get_or_init(|| tracing::info!("XeLL: waiting at the start of the game tick"));
+    Some(r.id)
+}
+
+pub fn early_tick_end(id: u32) {
+    let Ok(mut lock) = RUNNING.try_lock() else { return };
+    let Some(r) = lock.as_mut().filter(|r| r.id == id && r.simulation == Simulation::Started) else { return };
+    if let Some(api) = api() {
+        // SAFETY: simulation started with this same ID on the live context.
+        unsafe { (api.xell_marker)(r.xell, id, XELL_SIMULATION_END) };
+        r.simulation = Simulation::Ended;
+    }
+}
 
 fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
@@ -550,7 +594,7 @@ pub(crate) fn swap_chain(
     );
     // SAFETY: a live swap-chain proxy.
     let present_count = unsafe { chain3.GetLastPresentCount().ok() };
-    *held() = Some(Running { fg, xell, id: 0, slept: None, flags, enabled: false, tagged: false, id_valid: false, gathering: false, present_count, meter: Meter::new(), interpolated, most });
+    *held() = Some(Running { fg, xell, id: 0, slept: None, simulation: Simulation::Pending, flags, enabled: false, tagged: false, id_valid: false, gathering: false, present_count, meter: Meter::new(), interpolated, most });
     PRESENTS.store(true, Relaxed);
     SHOWN_EACH.store(0, Relaxed);
     Some(chain3)
@@ -589,10 +633,15 @@ pub(crate) fn tag(
     sleep(api, r);
     // SAFETY: a live XeLL context and this present's frame id.
     unsafe {
-        for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
-            (api.xell_marker)(r.xell, id, marker);
+        if r.simulation == Simulation::Pending {
+            (api.xell_marker)(r.xell, id, XELL_SIMULATION_START);
         }
+        if r.simulation != Simulation::Ended {
+            (api.xell_marker)(r.xell, id, XELL_SIMULATION_END);
+        }
+        (api.xell_marker)(r.xell, id, XELL_RENDERSUBMIT_START);
     }
+    r.simulation = Simulation::Ended;
     r.tagged = false;
     if !wants_inputs() {
         if std::mem::take(&mut r.gathering) { crate::dlssfg::forget_inputs(); }
@@ -723,6 +772,20 @@ pub(crate) fn before_present() {
     // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
+    if early_ready() {
+        // Loading or a frame without inputs may miss both the tick and tag hooks.
+        sleep(api, r);
+        // SAFETY: each marker belongs to this live context's current frame.
+        unsafe {
+            if r.simulation == Simulation::Pending {
+                (api.xell_marker)(r.xell, r.id, XELL_SIMULATION_START);
+            }
+            if r.simulation != Simulation::Ended {
+                (api.xell_marker)(r.xell, r.id, XELL_SIMULATION_END);
+            }
+        }
+        r.simulation = Simulation::Ended;
+    }
     // SAFETY: live contexts.
     unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
@@ -761,7 +824,10 @@ pub(crate) fn after_present(chain: &IDXGISwapChain3, dxgi_ok: bool) {
     }
     crate::dlssfg::trace_xess_result(output);
     r.id = r.id.wrapping_add(1);
-    sleep(api, r);
+    r.simulation = Simulation::Pending;
+    if !early_ready() || actual <= 1 {
+        sleep(api, r);
+    }
     if actual > 1 && GENERATED.fetch_add(u64::from(actual - 1), Relaxed) == 0 {
         tracing::info!(shown = actual, "XeSS frame generation: generating");
     }

@@ -1151,7 +1151,9 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();
+    let xell_id = larp_gpu::xefg::early_tick_begin();
     let result = original(state);
+    if let Some(id) = xell_id { larp_gpu::xefg::early_tick_end(id); }
     larp_hle::reflex::tick_end();
     result
 }
