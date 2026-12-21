@@ -21,6 +21,7 @@ use larp_game::settings::{Page, When};
 use crate::modules::gameinput::mouse;
 
 use super::State;
+use super::console_profile::Profile as ConsoleProfile;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
 /// Where the cursor is in the new look.
@@ -241,6 +242,28 @@ fn tabs(s: &State) -> Vec<Tab> {
         .map(Item::Opt)
         .collect();
     tabs[5].sections.push(Section { title: "look.section.other", items: other });
+
+    let mut pro_sections = vec![Section {
+        title: "kto.section.ps5_pro",
+        items: vec![Item::Console, Item::Restart],
+    }];
+    if ConsoleProfile::current() == ConsoleProfile::Ps5Pro {
+        let display = ["resolution", "upscaler", "upscaler_mode", "frame_generator", "frame_generation"];
+        pro_sections.push(Section {
+            title: "kto.section.display",
+            items: display.into_iter().filter_map(find).map(Item::Opt).collect(),
+        });
+        let mut detail: [Vec<Item>; UNTESTED_TABS.len()] = Default::default();
+        for key in super::console_profile::detail_keys() {
+            if let Some(o) = find(key) {
+                detail[untested_tab(key)].push(Item::Opt(o));
+            }
+        }
+        for (title, items) in UNTESTED_TABS.into_iter().zip(detail) {
+            pro_sections.push(Section { title, items });
+        }
+    }
+    tabs.insert(2, Tab { name: "kto.tab.ps5_pro", sections: pro_sections });
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
         if !placed[o] && opt.def.page == Page::Untested {
@@ -271,6 +294,8 @@ fn t(key: &str) -> &str {
         "kto.tab.overview" => kto("Overview", "Обзор"),
         "kto.section.overview" => kto("Kadrift   /   Overview", "Kadrift   /   Обзор"),
         "kto.tab.graphics" => kto("Graphics", "Графика"),
+        "kto.tab.ps5_pro" => "PS5 Pro",
+        "kto.section.ps5_pro" => kto("PS5 Pro experimental profile", "Экспериментальный профиль PS5 Pro"),
         "kto.section.display" => kto("Display and rendering", "Экран и рендер"),
         "kto.section.detail" => kto("Level of detail", "Детализация"),
         "kto.section.shadows" => kto("Shadows", "Тени"),
@@ -312,7 +337,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         }
         Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
-        Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
+        Item::Console if !menu::console_fixed() => Some((ConsoleProfile::ALL.len(), menu::console_profile(s) as usize)),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
         _ => None,
     }
@@ -345,11 +370,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
-        Item::Console => {
-            if (to == 1) != menu::series_s(s) {
-                menu::switch_console(s);
-            }
-        }
+        Item::Console => menu::set_console_profile(s, ConsoleProfile::ALL[to]),
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::Profile(_) | Item::Restart | Item::Export | Item::Import | Item::BenchRun | Item::BenchRecord => {}
     }
@@ -500,9 +521,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.console.cli").to_owned());
             }
             Some(Item::Console) => {
-                if act & RESET == 0 || menu::series_s(s) {
-                    menu::switch_console(s);
-                }
+                let count = ConsoleProfile::ALL.len();
+                let now = menu::console_profile(s) as usize;
+                let to = if act & RESET != 0 { 0 } else if back { (now + count - 1) % count } else { (now + 1) % count };
+                menu::set_console_profile(s, ConsoleProfile::ALL[to]);
             }
             Some(Item::KeyboardDriving) => {
                 let now = usize::from(mouse::keyboard_driving_wanted());
@@ -611,8 +633,12 @@ fn heap_name(mb: Option<u32>) -> String {
     }
 }
 
-fn console_name(series_s: bool) -> &'static str {
-    if series_s { "Xbox Series S" } else { "Xbox Series X" }
+fn console_name(profile: ConsoleProfile) -> &'static str {
+    if profile == ConsoleProfile::Ps5Pro {
+        kto("PS5 Pro (experimental)", "PS5 Pro (эксперимент)")
+    } else {
+        profile.label()
+    }
 }
 
 fn view(s: &State) -> View {
@@ -623,7 +649,7 @@ fn view(s: &State) -> View {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
     let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
-    let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
+    let console_words = ConsoleProfile::ALL.map(|profile| console_name(profile).to_owned());
     let mut lines = Vec::new();
     let mut picked = 0;
     let mut n = 0;
@@ -748,13 +774,13 @@ fn view(s: &State) -> View {
                     pending: false,
                 },
                 Item::Console => {
-                    let chosen = menu::series_s(s);
-                    let running = crate::console::current() == crate::console::Console::SeriesS;
+                    let chosen = menu::console_profile(s);
+                    let running = ConsoleProfile::current();
                     let pending = !menu::console_fixed() && chosen != running;
                     pending_any |= pending;
                     Line::Row {
-                        label: t("look.console.label").to_owned(),
-                        value: console_words[usize::from(chosen)].clone(),
+                        label: kto("Console profile", "Профиль консоли").to_owned(),
+                        value: console_words[chosen as usize].clone(),
                         values: console_words.to_vec(),
                         control: Control::Choice,
                         dim: menu::console_fixed(),
@@ -903,17 +929,20 @@ fn view(s: &State) -> View {
             Vec::new(),
         ),
         Some(Item::Console) => {
-            let chosen = menu::series_s(s);
-            let running = crate::console::current() == crate::console::Console::SeriesS;
+            let chosen = menu::console_profile(s);
+            let running = ConsoleProfile::current();
             let mut notes = vec![t("look.console.next").to_owned()];
+            notes.push(kto("Recommended for faster Radeon GPUs with 12 GiB VRAM or more.",
+                "Рекомендуется для производительных Radeon с 12 ГиБ VRAM и выше.").to_owned());
             if menu::console_fixed() {
                 notes.push(t("look.console.cli").to_owned());
             }
             notes.push(format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&console_name(running)])));
             (
-                t("look.console.label").to_owned(),
-                t("look.console.about").to_owned(),
-                vec![(console_words[0].clone(), !chosen), (console_words[1].clone(), chosen)],
+                kto("Console profile", "Профиль консоли").to_owned(),
+                kto("PS5 Pro starts from Series X with VODKA's higher-detail preset and saves its own graphics settings.",
+                    "PS5 Pro использует Series X с настройками повышенной детализации из VODKA и хранит графику отдельно.").to_owned(),
+                ConsoleProfile::ALL.into_iter().zip(console_words).map(|(profile, name)| (name, profile == chosen)).collect(),
                 notes,
             )
         }
@@ -993,7 +1022,7 @@ fn view(s: &State) -> View {
     let release = option_env!("LARP_RELEASE_VERSION")
         .and_then(|version| version.split_once(" Kadrift "))
         .map_or("3.13", |(_, release)| release);
-    let platform = console_name(crate::console::current() == crate::console::Console::SeriesS);
+    let platform = console_name(ConsoleProfile::current());
     let mut title = format!("Kadrift  /  {release}   ·   {platform}   ·   LARP-AMD 4.7.4");
     if let Some(ver) = larp_gpu::dlss::active_fsr_version() {
         title.push_str(&format!("   ·   FSR {ver}"));

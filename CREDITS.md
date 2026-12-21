@@ -13,4 +13,6 @@ Kadrift maintainer: [mynameisboss67](https://github.com/mynameisboss67).
 - [Darner](https://github.com/tyr0nsur/Darner) for DualSense, button prompts and mouse camera work. MrEikka and jaxe for RX 6000 work.
 - [Microsoft Direct3D 12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2), [AMD FSR SDK](https://gpuopen.com/amd-fsr-sdk/) and [SDL](https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22) have separate licenses.
 
+- [VODKA v0.8.1 PS5 Pro graphics preset](https://github.com/skuza-oss/vodka/blob/v0.8.1/launcher/src/graphics-presets.ts), adapted from recompdev/tequila v0.3.0 and LMB v0.6.3 in VODKA.
+
 Kadrift source is distributed under [GPL-3.0-or-later](LICENSE). The release includes the runtime dependency notices. The source bundle retains vendored library notices and per-file attribution.

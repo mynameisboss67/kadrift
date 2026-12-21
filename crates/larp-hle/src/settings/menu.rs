@@ -225,13 +225,13 @@ pub(super) fn classic(s: &State) -> bool {
     value(s, "style").as_deref() != Some("new")
 }
 
-/// The console chosen for the next start (true: Series S).
-pub(super) fn series_s(s: &State) -> bool {
-    match value(s, "console").as_deref() {
-        Some("series-s") => true,
-        Some("series-x") => false,
-        _ => crate::console::current() == crate::console::Console::SeriesS,
+/// Console graphics profile chosen for the next start.
+pub(super) fn console_profile(s: &State) -> super::console_profile::Profile {
+    use super::console_profile::Profile;
+    if console_fixed() {
+        return Profile::current();
     }
+    value(s, "console").as_deref().and_then(Profile::from_token).unwrap_or_else(Profile::current)
 }
 
 /// Whether the command line fixed the console.
@@ -254,11 +254,12 @@ pub(super) fn set_see(s: &mut State, to: u8) {
     set_value(s, "see", Some(&to.to_string()));
 }
 
-/// The other console for the next start.
-pub(super) fn switch_console(s: &mut State) {
-    let to = !series_s(s);
-    set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
-    println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
+/// Save the selected profile for the next start.
+pub(super) fn set_console_profile(s: &mut State, profile: super::console_profile::Profile) {
+    if !console_fixed() && console_profile(s) != profile {
+        set_value(s, "console", Some(profile.token()));
+        println!("settings       menu: console at the next start -> {}", profile.label());
+    }
 }
 
 /// The other style, kept in its file.

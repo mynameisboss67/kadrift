@@ -59,6 +59,16 @@ try {
     $afterOff = & $start -StateDirectory $state -DryRun | ConvertFrom-Json
     Assert-KtoTest ($LASTEXITCODE -eq 0 -and !$afterOff.experimentalFoliage) 'F10 foliage off on the next launch'
     Write-Host 'PASS  F10 profile and foliage selection preserved, English, budgets, diagnostics and shader preparation'
+
+    $proSettings = Join-Path (Split-Path -Parent $settings) 'settings-ps5-pro.ini'
+    Write-KtoIniValues $proSettings 'picture' ([ordered]@{language='ru'})
+    Write-KtoIniValues $menu '' ([ordered]@{console='ps5-pro'})
+    $pro = & $start -StateDirectory $state -DryRun | ConvertFrom-Json
+    Assert-KtoTest ($LASTEXITCODE -eq 0 -and $pro.console -eq 'ps5-pro' -and $pro.language -eq 'ru') 'PS5 Pro selects its own saved settings'
+    Write-KtoIniValues $menu '' ([ordered]@{console='series-s'})
+    $seriesS = & $start -StateDirectory $state -DryRun | ConvertFrom-Json
+    Assert-KtoTest ($LASTEXITCODE -eq 0 -and $seriesS.console -eq 'series-s' -and $seriesS.language -eq 'en') 'Series S uses the original settings after leaving PS5 Pro'
+    Write-Host 'PASS  PS5 Pro and Series S keep their own settings across restart'
 } finally {
     if ([IO.Directory]::Exists($test) -and [IO.Path]::GetDirectoryName($test) -eq $tempRoot -and
         [IO.Path]::GetFileName($test) -match '^kadrift-test-[a-f0-9]{32}$' -and

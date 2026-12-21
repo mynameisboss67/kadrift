@@ -694,10 +694,12 @@ mod layer_tests {
 pub fn chosen_console(settings: &Path) -> Option<bool> {
     match menu_value(settings, "console")?.as_str() {
         "series-s" => Some(true),
-        "series-x" => Some(false),
+        "series-x" | "ps5-pro" => Some(false),
         _ => None,
     }
 }
+
+pub mod console_profile;
 
 static CONSOLE_FROM_COMMAND_LINE: AtomicBool = AtomicBool::new(false);
 

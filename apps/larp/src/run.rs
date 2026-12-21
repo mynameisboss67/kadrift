@@ -15,6 +15,7 @@ pub fn run(
     title_args: &[String],
 ) -> Result<()> {
     use std::sync::Arc;
+    use larp_hle::settings::console_profile::Profile;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
@@ -81,27 +82,23 @@ pub fn run(
     larp_hle::modules::files::mount_at('T', &temp);
     let settings = storage.with_file_name("settings.ini");
     let menu_value = |key| larp_hle::settings::menu_value(&settings, key);
-    let console_kind = |value: &str| match value {
-        "series-s" => Some(Console::SeriesS),
-        "series-x" => Some(Console::SeriesX),
-        _ => None,
-    };
     larp_hle::settings::console_from_command_line(console.is_some());
-    let console = console
-        .or_else(|| menu_value("console").as_deref().and_then(console_kind))
-        .or_else(|| std::env::var("LARP_KADRIFT_CONSOLE").ok().as_deref().and_then(console_kind))
-        .unwrap_or(Console::SeriesX);
+    let profile = console.map(|choice| match choice {
+        Console::SeriesX => Profile::SeriesX,
+        Console::SeriesS => Profile::SeriesS,
+        Console::Ps5Pro => Profile::Ps5Pro,
+    })
+        .or_else(|| menu_value("console").as_deref().and_then(Profile::from_token))
+        .or_else(|| std::env::var("LARP_KADRIFT_CONSOLE").ok().as_deref().and_then(Profile::from_token))
+        .unwrap_or(Profile::SeriesX);
     let menu_budget = |key| {
         menu_value(key).and_then(|value| value.parse::<u64>().ok()).filter(|&mb| mb > 0 && mb <= u64::MAX >> 20)
     };
     let stream_budget = stream_budget.or_else(|| menu_budget("stream_budget"));
     let card_budget = card_budget.or_else(|| menu_budget("card_budget"));
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    larp_hle::console::set(match console {
-        Console::SeriesX => larp_hle::console::Console::SeriesX,
-        Console::SeriesS => larp_hle::console::Console::SeriesS,
-    });
-    println!("console        {}", larp_hle::console::current().name());
+    profile.activate();
+    println!("console        {}", profile.label());
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -146,7 +143,9 @@ pub fn run(
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     // The settings file first: mouse and keyboard is a setting of the title's (`darner_mouse`,
     // the launcher's Controls tab and F10), and `auto` asks whether it is on.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    let dedicated_vram = std::env::var("KADRIFT_DEDICATED_VRAM_BYTES").ok().and_then(|bytes| bytes.parse().ok());
+    let settings = profile.prepare_settings(&settings, dedicated_vram).context("preparing console graphics settings")?;
+    larp_hle::settings::load(settings);
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
@@ -205,7 +204,7 @@ pub fn run(
         crate::hooks::ui_pool_for_resolution(
             &hash,
             image.base(),
-            matches!(console, Console::SeriesS),
+            profile == Profile::SeriesS,
             res,
         );
     }
@@ -228,7 +227,7 @@ settings: {}
 options: {}
 {system}",
             env!("LARP_VERSION"),
-            if matches!(console, Console::SeriesS) { "Series S" } else { "Series X" },
+            profile.label(),
             larp_hle::settings::SUMMARY.get().map_or("(none read)", |s| s.as_str()),
             if options.is_empty() { "(none)".to_owned() } else { options.join(" ") },
         ));

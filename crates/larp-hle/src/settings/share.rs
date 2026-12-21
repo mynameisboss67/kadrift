@@ -24,6 +24,7 @@ use larp_game::settings::{SETTINGS, When};
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
 
 use super::extra::{self, STARTS, Store};
+use super::console_profile::Profile as ConsoleProfile;
 use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
 
 /// The columns a note has in the classic panel's one line.
@@ -92,7 +93,10 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
     if menu::value(s, "console").is_some() {
-        out.push(entry(MENU_SECTION, "console", if menu::series_s(s) { "series-s" } else { "series-x" }));
+        let picked = menu::console_profile(s);
+        let base = s.path.with_file_name("settings.ini");
+        let profile = if picked.settings_path(&base) == s.path { picked } else { ConsoleProfile::current() };
+        out.push(entry(MENU_SECTION, "console", profile.token()));
     }
     for (i, start) in STARTS.iter().enumerate() {
         if start.store == Store::Menu && !not_kept(start.key) {
@@ -185,7 +189,7 @@ pub(super) enum MenuSet {
     Style { classic: bool },
     See(u8),
     Text(&'static str),
-    Console { series_s: bool },
+    Console(ConsoleProfile),
 }
 
 /// What an import will do, checked: nothing here is applied yet.
@@ -272,10 +276,9 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(t) => plan.menu.push(MenuSet::Text(t)),
                     None => bad(&mut plan),
                 },
-                "console" => match l.value.to_ascii_lowercase().as_str() {
-                    "series-s" => plan.menu.push(MenuSet::Console { series_s: true }),
-                    "series-x" => plan.menu.push(MenuSet::Console { series_s: false }),
-                    _ => bad(&mut plan),
+                "console" => match ConsoleProfile::from_token(&l.value.to_ascii_lowercase()) {
+                    Some(profile) => plan.menu.push(MenuSet::Console(profile)),
+                    None => bad(&mut plan),
                 },
                 key => match STARTS.iter().position(|st| st.key == key && st.store == Store::Menu && !not_kept(key)) {
                     None => plan.ignored.push(name),
@@ -375,17 +378,51 @@ fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, aut
 pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let mut applied = 0;
     let mut restart = false;
+    let base = s.path.with_file_name("settings.ini");
+    let destination = plan.menu.iter().find_map(|set| match set {
+        MenuSet::Console(profile) if !menu::console_fixed() && profile.settings_path(&base) != s.path => Some(*profile),
+        _ => None,
+    });
+    let mut other_profile = if let Some(profile) = destination.filter(|_| !plan.settings.is_empty()) {
+        let dedicated_vram = std::env::var("KADRIFT_DEDICATED_VRAM_BYTES").ok().and_then(|bytes| bytes.parse().ok());
+        let open = |path: PathBuf| match super::read_text(&path) {
+            Ok(text) => Ok((path, text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((path, super::file::default_text())),
+            Err(error) => Err(error),
+        };
+        match profile.prepare_settings(&base, dedicated_vram).and_then(open) {
+            Ok((path, text)) => Some((path, super::file::File::parse(&text))),
+            Err(error) => {
+                plan.skipped.push(("settings".to_owned(), error.to_string()));
+                return Outcome { applied, skipped: plan.skipped, ignored: plan.ignored.len(), restart };
+            }
+        }
+    } else {
+        None
+    };
     for (i, pick) in std::mem::take(&mut plan.settings) {
         let key = SETTINGS[i].key;
         if let Some(var) = s.opts[i].def.env.filter(|_| s.opts[i].env.is_some()) {
             plan.skipped.push((format!("{SETTINGS_SECTION}.{key}"), format!("fixed by {var} in the environment")));
             continue;
         }
-        if s.opts[i].wanted != pick && matches!(s.opts[i].when(s.live), When::Start(_)) {
-            restart = true;
+        if let Some((_, file)) = &mut other_profile {
+            let def = &SETTINGS[i];
+            file.set(def.key, pick.map_or("default", |index| def.choices[index].text), def.page);
+        } else {
+            if s.opts[i].wanted != pick && matches!(s.opts[i].when(s.live), When::Start(_)) {
+                restart = true;
+            }
+            menu::change(s, i, pick);
         }
-        menu::change(s, i, pick);
         applied += 1;
+    }
+    if let Some((path, file)) = other_profile {
+        if let Err(error) = save(&path, &file.text()) {
+            plan.skipped.push(("settings".to_owned(), error.to_string()));
+            return Outcome { applied: 0, skipped: plan.skipped, ignored: plan.ignored.len(), restart: false };
+        }
+        restart = true;
     }
     for set in std::mem::take(&mut plan.menu) {
         match set {
@@ -396,13 +433,13 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             }
             MenuSet::See(v) => menu::set_see(s, v),
             MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
-            MenuSet::Console { series_s } => {
+            MenuSet::Console(profile) => {
                 if menu::console_fixed() {
                     plan.skipped.push((format!("{MENU_SECTION}.console"), "fixed on the command line".to_owned()));
                     continue;
                 }
-                if menu::series_s(s) != series_s {
-                    menu::switch_console(s);
+                if menu::console_profile(s) != profile {
+                    menu::set_console_profile(s, profile);
                     restart = true;
                 }
             }

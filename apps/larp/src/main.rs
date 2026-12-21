@@ -236,6 +236,8 @@ enum Unimplemented {
 enum Console {
     SeriesX,
     SeriesS,
+    #[value(name = "ps5-pro")]
+    Ps5Pro,
 }
 
 fn main() -> Result<()> {
