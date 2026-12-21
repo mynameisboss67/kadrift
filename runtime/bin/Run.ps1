@@ -7,8 +7,7 @@ param(
     [switch]$DryRun,
     [switch]$VerifyXeSS,
     [switch]$EarlyInput,
-    [switch]$CpuExperiment,
-    [switch]$ExperimentalFoliage
+    [switch]$CpuExperiment
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -29,6 +28,7 @@ if (!$GameDirectory) { throw 'Run Kadrift.cmd and enter the folder containing ga
 $title = Resolve-KtoTitle ($GameDirectory.Trim().Trim('"'))
 $game = [IO.Path]::GetDirectoryName($title)
 $menuSettings = Get-KtoMenuPath $state
+$experimentalFoliage = (Read-KtoIniValue $menuSettings 'experimental_foliage') -eq '1'
 $dedicated = Get-KtoDedicatedMemory
 $autoConsole = Resolve-KtoConsole auto $dedicated
 $console = Read-KtoIniValue $menuSettings 'console'
@@ -68,7 +68,9 @@ $vars['LARP_CACHE_DIR'] = if ($CacheDirectory) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDirectory)
 } else { Join-Path $state 'cache' }
 $vars['KADRIFT_UI_THEME'] = 'standard'
-$vars['LARP_KILLS_GO_ON'] = if ($ExperimentalFoliage) { '1' } else { '0' }
+# The normal run reads the F10 selection itself, including on an in-game restart.
+$vars.Remove('LARP_KILLS_GO_ON')
+if ($Mode -eq 'Prepare' -and $experimentalFoliage) { $vars['LARP_KILLS_GO_ON'] = '1' }
 if ($EarlyInput) { $vars['KADRIFT_XELL_EARLY'] = '1' }
 if (!$vars.ContainsKey('LARP_DSTORAGE_CACHE_GB')) { $vars['LARP_DSTORAGE_CACHE_GB'] = '4' }
 $vars['LARP_GAME_DIR'] = $game
@@ -139,7 +141,7 @@ if ($DryRun) {
         frameCapture = $vars.ContainsKey('RUST_FRAME_TIMES')
         memoryTrace = $vars.ContainsKey('LARP_R2_MEMORY_TRACE')
         fsrVersion = $vars['LARP_FSR_VERSION']
-        experimentalFoliage = $vars['LARP_KILLS_GO_ON'] -eq '1'
+        experimentalFoliage = $experimentalFoliage
         overlayTheme = $vars['KADRIFT_UI_THEME']
         earlyInput = if ($vars.ContainsKey('KADRIFT_XELL_EARLY')) { $vars['KADRIFT_XELL_EARLY'] -eq '1' }
             else { (Read-KtoIniValue $menuSettings 'xell_early') -ne '0' }

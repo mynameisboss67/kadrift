@@ -588,7 +588,8 @@ pub fn menu_choices(exe: &Path) {
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 16] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 17] = [
+        ("experimental_foliage", "LARP_KILLS_GO_ON", |v| (v == "1").then_some("1")),
         ("xell_early", "KADRIFT_XELL_EARLY", |v| match v {
             "1" => Some("1"),
             "0" => Some("0"),

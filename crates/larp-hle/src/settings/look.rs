@@ -85,7 +85,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "kto.tab.graphics", &[("kto.section.display", &["resolution","scaling_mode","upscaler","upscaler_mode","upscaler_sharpening"]),
-            ("kto.section.detail", &["texture_detail","texture_distance_all","object_detail_distance","grass_lod","tree_quality"]),
+            ("kto.section.detail", &["texture_detail","texture_distance_all","object_detail_distance","grass_lod","tree_quality","+experimental_foliage"]),
             ("kto.section.shadows", &["+sun_cascade_shadows","local_shadow_quality","directional_shadow_quality","shadow_soft_shadows"]),
             ("look.section.memory", &["+stream_budget", "+card_budget"])],
     ),
@@ -280,6 +280,9 @@ fn t(key: &str) -> &str {
         "look.start.xell_early.label" => kto("XeLL early input (experimental)", "Ранний ввод XeLL (эксперимент)"),
         "look.start.xell_early.about" => kto("Move XeLL's wait ahead of the game tick once XeSS frame generation is active.",
             "После запуска генерации XeSS переносит ожидание XeLL в начало игрового такта."),
+        "look.start.experimental_foliage.label" => kto("Foliage edges (experimental)", "Края листвы (эксперимент)"),
+        "look.start.experimental_foliage.about" => kto("Test an alternative foliage edge shader on Radeon. Changing this option may rebuild shaders after restart.",
+            "Экспериментальная обработка краёв листвы на Radeon. После смены режима шейдеры могут пересобраться."),
         "kto.tab.profiles" => kto("Profiles", "Профили"),
         "kto.section.profiles" => kto("Compare and apply", "Сравнить и применить"),
         "kto.section.benchmark" => kto("Benchmark and diagnostics", "Тест и диагностика"),
@@ -721,6 +724,10 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
+                    let pending = o.key == "experimental_foliage"
+                        && !fixed
+                        && (o.values[at].0 == "1") != std::env::var("LARP_KILLS_GO_ON").is_ok_and(|v| v.trim() == "1");
+                    pending_any |= pending;
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
@@ -729,7 +736,7 @@ fn view(s: &State) -> View {
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::See => Line::Row {

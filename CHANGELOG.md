@@ -5,7 +5,7 @@
 - Reuse FSR depth and motion bindings, query texture allocator statistics once for the frame budget, and retire cold D3D12 command allocators when VRAM is under pressure.
 - Deduplicate pending decoded-block writes in DirectStorage. Limit the optional in-memory write backlog to 64 MiB on systems with up to 16 GiB RAM. Keep the 4 GiB disk cache cap and low-disk-space safeguards.
 - Reclaim ended views that pin old render pools after settings changes, and reset temporal history after a render rebuild.
-- Add opt-in Radeon foliage shader handling. Enable it with Kadrift.cmd -ExperimentalFoliage.
+- Add opt-in Radeon foliage shader handling. Enable it in F10 → Graphics → Level of detail → Foliage edges (experimental) and restart the game.
 - The optional -CpuExperiment switch reserves a worker for urgent pipelines and limits background pipeline creation to one worker after the known pipelines are ready.
 - On the test PC with a Core i3-12100F and Radeon RX 6600 XT, the maintainer observed approximately 300–500 MB lower VRAM usage in selected scenes and about 100 MB lower RAM usage on average across informal comparisons. The mouse response and performance observations depend on the scene and system.
 

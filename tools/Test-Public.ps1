@@ -24,9 +24,6 @@ try {
         $play.logLevel -eq 'error' -and $play.nativeXeSSOutput -and !$play.memoryTrace -and $play.language -eq 'ru' -and !$play.experimentalFoliage -and !$play.tearing -and
         $play.liveFrameMultiplier -and $play.earlyInput -and ($play.arguments -join ' ') -eq
         'run game_scarlett_master.exe --execute --lang ru -- -skipToIIS') 'Direct CMD with spaced Unicode folder'
-    $foliage = & $start -StateDirectory $state -GameDirectory $game -ExperimentalFoliage -DryRun | ConvertFrom-Json
-    Assert-KtoTest ($LASTEXITCODE -eq 0 -and $foliage.experimentalFoliage -and
-        ($foliage.arguments -join ' ') -eq ($play.arguments -join ' ')) 'Experimental foliage is opt-in'
     Assert-KtoTest (![IO.Directory]::Exists($state)) 'Dry run must not write state'
     Assert-KtoTest ((Resolve-KtoConsole auto 8GB) -eq 'series-s' -and
         (Resolve-KtoConsole auto 12GB) -eq 'series-x' -and (Resolve-KtoConsole auto 16GB) -eq 'series-x') 'Adaptive console defaults'
@@ -45,20 +42,23 @@ try {
         (Read-KtoIniValue $menu 'xell_early') -eq '1' -and
         (Read-KtoIniValue $menu 'style') -eq 'new' -and (Read-KtoIniValue $menu 'perf_overlay') -eq '1') 'Fresh XeSS preset and Kadrift settings'
     Write-KtoIniValues $settings 'picture' ([ordered]@{language='en'; frame_generation='5x'})
-    Write-KtoIniValues $menu '' ([ordered]@{console='series-x'; stream_budget='4000'; card_budget='12288'; perf_overlay='1'; xell_early='0'})
+    Write-KtoIniValues $menu '' ([ordered]@{console='series-x'; stream_budget='4000'; card_budget='12288'; perf_overlay='1'; xell_early='0'; experimental_foliage='1'})
     $savedPicture = [IO.File]::ReadAllText($settings)
     Initialize-KtoSettings $state
     Assert-KtoTest ([IO.File]::ReadAllText($settings) -ceq $savedPicture) 'Saved F10 settings'
     $play = & $start -StateDirectory $state -DryRun | ConvertFrom-Json
     Assert-KtoTest ($LASTEXITCODE -eq 0 -and $play.language -eq 'en' -and $play.console -eq 'series-x' -and
         $play.menuStreamBudgetMiB -eq '4000' -and $play.menuCardBudgetMiB -eq '12288' -and
-        $play.liveFrameMultiplier -and !$play.earlyInput -and ($play.arguments -join ' ') -eq
+        $play.liveFrameMultiplier -and !$play.earlyInput -and $play.experimentalFoliage -and ($play.arguments -join ' ') -eq
         'run game_scarlett_master.exe --execute --lang en -- -skipToIIS') 'Honor F10 selections without pinning CLI controls'
     $diag = & $start -Mode Diagnostics -StateDirectory $state -DryRun | ConvertFrom-Json
     $prep = & $start -Mode Prepare -StateDirectory $state -DryRun | ConvertFrom-Json
     Assert-KtoTest ($LASTEXITCODE -eq 0 -and $diag.frameCapture -and $diag.memoryTrace -and $diag.logLevel -eq 'info' -and
-        !$prep.frameCapture -and ($prep.arguments -join ' ') -eq 'prepare-shaders <folder> --pipelines --lang en') 'Diagnostics and shader preparation'
-    Write-Host 'PASS  F10 profile preserved, English, console and memory budgets, separate diagnostics and shader preparation'
+        !$prep.frameCapture -and $prep.experimentalFoliage -and ($prep.arguments -join ' ') -eq 'prepare-shaders <folder> --pipelines --lang en') 'Diagnostics and shader preparation'
+    Write-KtoIniValues $menu '' ([ordered]@{experimental_foliage='0'})
+    $afterOff = & $start -StateDirectory $state -DryRun | ConvertFrom-Json
+    Assert-KtoTest ($LASTEXITCODE -eq 0 -and !$afterOff.experimentalFoliage) 'F10 foliage off on the next launch'
+    Write-Host 'PASS  F10 profile and foliage selection preserved, English, budgets, diagnostics and shader preparation'
 } finally {
     if ([IO.Directory]::Exists($test) -and [IO.Path]::GetDirectoryName($test) -eq $tempRoot -and
         [IO.Path]::GetFileName($test) -match '^kadrift-test-[a-f0-9]{32}$' -and
