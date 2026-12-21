@@ -1,3 +1,12 @@
+# Kadrift v3.16-pre.1
+
+This prerelease packages the tested Unified Pro runner. The executable retains its v3.15 Unified Pro label and is byte-identical to the build used for the rollback playtest.
+
+- Choose Xbox Series S, Xbox Series X, or the experimental PS5 Pro graphics profile under F10 → PS5 Pro → Console profile. Restart to apply. The PS5 Pro profile uses the Series X engine path, keeps its own graphics settings and shares saved games.
+- On first selecting Pro with 8 GiB or less of detected dedicated VRAM, reduce BVH quality, reflections and high-detail vehicles, and disable distant RT shadows and full-resolution fog. A faster Radeon with at least 12 GiB is recommended for the full Pro profile.
+- Changing the scale of an inactive external upscaler no longer requests a render reset. The setting is retained for later use. Removed DittoSR from the menu because it selected the built-in upscaler. Reduced reference-count operations during FSR dispatch.
+- The initial 1080p profile uses FSR Quality 62.5%, XeSS 5× with early XeLL, Low soft shadows and the game's default tree quality. Existing profiles keep their saved values.
+
 # Kadrift v3.15
 
 - Adjusted mouse packet delivery across camera blends so each camera consumes a packet once per game tick. XeLL early input is the default with active XeSS frame generation. It can be changed in F10 and takes effect on restart.

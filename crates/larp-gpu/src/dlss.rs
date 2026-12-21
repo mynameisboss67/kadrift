@@ -139,7 +139,23 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    upscaler_request(asked_upscaler(), ASKED_SCALE.load(Relaxed))
+}
+
+fn upscaler_request(upscaler: u32, external_scale: u32) -> u64 {
+    // The title's upscaler takes its scale from the game's settings block.
+    // Remember the external scale separately so it cannot ask for a reset here.
+    let scale = if upscaler == OWN { 1.0_f32.to_bits() } else { external_scale };
+    u64::from(scale) | u64::from(upscaler) << UPSCALER_SHIFT
+}
+
+#[test]
+fn an_inactive_external_scale_does_not_change_the_reset_request() {
+    let balanced = 0.58_f32.to_bits();
+    let native = 1.0_f32.to_bits();
+    assert_eq!(upscaler_request(OWN, balanced), upscaler_request(OWN, native));
+    assert_ne!(upscaler_request(FSR, balanced), upscaler_request(FSR, native));
+    assert_ne!(upscaler_request(OWN, balanced), upscaler_request(FSR, balanced));
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`] or [`XESS`]; `None` (or any other
@@ -276,7 +292,7 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
-/// Whether an external PC upscaler (DLSS, FSR, or DittoSR) is enabled and
+/// Whether an external PC upscaler (DLSS, FSR, or XeSS) is enabled and
 /// ready to answer instead of the title's built-in temporal upscaler.
 pub fn external_active() -> bool {
     NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN

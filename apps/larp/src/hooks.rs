@@ -1822,7 +1822,10 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
-    original(fsr, width, height, out_width, out_height);
+    let original_result = original(fsr, width, height, out_width, out_height);
+    if !larp_hle::dlss::answers() {
+        return original_result;
+    }
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {

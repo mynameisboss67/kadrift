@@ -949,10 +949,14 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Reset || matches!(def.target, Target::FrameGeneration | Target::FrameGenerator | Target::TextureDetail) {
+            let rebuild = w == When::Reset
+                && (def.target != Target::UpscalerScale || larp_gpu::dlss::external_active());
+            if rebuild || matches!(def.target, Target::FrameGeneration | Target::FrameGenerator | Target::TextureDetail) {
                 larp_gpu::cardmem::graphics_settings_changed();
             }
-            if w == When::Now {
+            if w == When::Reset && !rebuild {
+                "saved for the next time an external upscaler is active"
+            } else if w == When::Now {
                 "at once, by the layer"
             } else {
                 "at the title's frame reset, which the layer asks for"

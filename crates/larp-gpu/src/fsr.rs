@@ -493,7 +493,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
-    let Some(runtime) = ctx.runtime.clone() else {
+    let Some(runtime) = ctx.runtime.as_ref() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };

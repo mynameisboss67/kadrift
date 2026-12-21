@@ -197,7 +197,7 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
 }
 
 /// Opt-in (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
-/// when DLSS, FSR, or DittoSR is active instead of bypassing it.
+/// when DLSS, FSR, or XeSS is active instead of bypassing it.
 fn keep_game_taa() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     *KEEP.get_or_init(|| {
@@ -326,7 +326,9 @@ fn output_size_alias(text: &str) -> &str {
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
-    if value.eq_ignore_ascii_case("default") {
+    if value.eq_ignore_ascii_case("default")
+        || (s.target == Target::Upscaler && value.eq_ignore_ascii_case("dittosr"))
+    {
         return Some(None);
     }
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {

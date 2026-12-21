@@ -36,8 +36,9 @@ try {
     Assert-KtoTest ((Read-KtoIniValue $settings 'frame_generator') -eq 'xess' -and
         (Read-KtoIniValue $settings 'frame_generation') -eq '5x' -and
         (Read-KtoIniValue $settings 'resolution') -eq '1920x1080' -and
-        (Read-KtoIniValue $settings 'upscaler_mode') -eq 'balanced' -and
-        (Read-KtoIniValue $settings 'tree_quality') -eq 'ultra' -and
+        (Read-KtoIniValue $settings 'upscaler_mode') -eq 'quality 62.5%' -and
+        (Read-KtoIniValue $settings 'shadow_soft_shadows') -eq 'low' -and
+        (Read-KtoIniValue $settings 'tree_quality') -eq 'default' -and
         (Read-KtoIniValue $settings 'language') -eq 'ru' -and
         (Read-KtoIniValue $menu 'xell_early') -eq '1' -and
         (Read-KtoIniValue $menu 'style') -eq 'new' -and (Read-KtoIniValue $menu 'perf_overlay') -eq '1') 'Fresh XeSS preset and Kadrift settings'

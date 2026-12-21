@@ -18,6 +18,15 @@ static PRO_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 const PRO_SETTINGS: &str = include_str!("ps5-pro.ini");
 
+const PRO_8_GIB_SETTINGS: &[(&str, &str)] = &[
+    ("bvh_quality", "high"),
+    ("reflection_quality", "medium"),
+    ("rt_lod_light_shadows", "off"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("vehicle_texture_limit", "high"),
+    ("vehicle_hd_count", "1"),
+];
+
 pub(super) fn detail_keys() -> impl Iterator<Item = &'static str> {
     PRO_SETTINGS.lines().filter_map(|line| line.split_once('=').map(|(key, _)| key.trim()))
 }
@@ -87,10 +96,10 @@ fn pro_settings(base: &str, dedicated_vram: Option<u64>) -> io::Result<String> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("invalid PS5 Pro setting: {}", entry.key)))?;
         settings.set(def.key, entry.value, def.page);
     }
-    // Keep the high-detail lighting and materials, with fewer of the largest vehicle textures on 8 GiB cards.
     if dedicated_vram.is_some_and(|bytes| bytes > 0 && bytes <= 8 << 30) {
-        settings.set("vehicle_texture_limit", "high", Page::Untested);
-        settings.set("vehicle_hd_count", "1", Page::Untested);
+        for &(key, value) in PRO_8_GIB_SETTINGS {
+            settings.set(key, value, Page::Untested);
+        }
     }
     // Use a sharper input for the Pro preset at 1080p where the adapter has memory headroom.
     let value_is = |key, value| super::layer_value_in(base, key).as_deref() == Some(value);
@@ -119,12 +128,16 @@ mod tests {
         for field in super::super::file::File::parse(PRO_SETTINGS).entries() {
             assert_eq!(get(&donor, field.key), field.value, "{}", field.key);
             assert_eq!(get(&large, field.key), field.value, "{}", field.key);
-            if !matches!(field.key, "vehicle_hd_count" | "vehicle_texture_limit") {
-                assert_eq!(get(&small, field.key), field.value, "{}", field.key);
-            }
+            let budget_value = PRO_8_GIB_SETTINGS.iter().find(|entry| entry.0 == field.key)
+                .map_or(field.value, |entry| entry.1);
+            assert_eq!(get(&small, field.key), budget_value, "{}", field.key);
         }
         assert_eq!(get(&small, "vehicle_hd_count"), "1");
         assert_eq!(get(&small, "vehicle_texture_limit"), "high");
+        assert_eq!(get(&small, "bvh_quality"), "high");
+        assert_eq!(get(&small, "reflection_quality"), "medium");
+        assert_eq!(get(&small, "rt_lod_light_shadows"), "off");
+        assert_eq!(get(&small, "volumetrics_raymarch_resolution_unclamped"), "off");
         assert_eq!(get(&small, "upscaler_mode"), "balanced");
         assert_eq!(get(&large, "upscaler_mode"), "quality");
         assert_eq!(get(&large, "frame_generation"), "5x");

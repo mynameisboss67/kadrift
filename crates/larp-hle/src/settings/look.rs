@@ -934,6 +934,10 @@ fn view(s: &State) -> View {
             let mut notes = vec![t("look.console.next").to_owned()];
             notes.push(kto("Recommended for faster Radeon GPUs with 12 GiB VRAM or more.",
                 "Рекомендуется для производительных Radeon с 12 ГиБ VRAM и выше.").to_owned());
+            if chosen == ConsoleProfile::Ps5Pro {
+                notes.push(kto("On 8 GiB cards, the initial preset reduces distant RT shadows, reflections, fog resolution, BVH detail and high-detail vehicles.",
+                    "На картах с 8 ГиБ профиль отключает дальние RT-тени и полный рендер тумана, снижает качество отражений, BVH и текстур машин.").to_owned());
+            }
             if menu::console_fixed() {
                 notes.push(t("look.console.cli").to_owned());
             }
@@ -2104,6 +2108,15 @@ fn graphics_impact(key: &str) -> Option<&'static str> {
         "local_shadow_quality" | "directional_shadow_quality" | "shadow_soft_shadows" =>
             kto("Higher values: moderate to high GPU impact, scene-dependent.",
                 "Выше значение: средняя или сильная нагрузка на GPU, зависит от сцены."),
+        "volumetrics_raymarch_resolution_unclamped" =>
+            kto("Full-resolution fog can be expensive in scenes with dense volumetric effects.",
+                "Туман полного разрешения может сильно нагружать GPU в сценах с объёмными эффектами."),
+        "rt_lod_light_shadows" =>
+            kto("Tracing shadows for distant lights can add GPU work in cities at night.",
+                "Трассировка теней от дальних источников может нагружать GPU ночью в городе."),
+        "reflection_quality" | "bvh_quality" =>
+            kto("Higher settings can increase GPU work and video memory use.",
+                "Высокие значения могут увеличить нагрузку на GPU и расход видеопамяти."),
         "frame_generation" | "frame_generator" =>
             kto("More generated frames add presentation work. Input still follows the game's frame rate.",
                 "Больше вставленных кадров увеличивает нагрузку вывода. Ввод зависит от базовых кадров."),

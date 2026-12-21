@@ -1,12 +1,18 @@
-# Kadrift v3.15
+# Kadrift v3.16-pre.1
 
-- Adjusted mouse packet delivery across camera blends so each camera consumes a packet once per game tick. XeLL early input is the default with active XeSS frame generation. It can be changed in F10 and takes effect on restart.
-- First-run settings use 1920×1080, a 60 FPS limit, FSR Balanced, XeSS 5×, early XeLL and Ultra tree quality. The initial language is Russian. English is available in F10. F10 provides individual graphics settings, profile import and export, and the green F9 overlay reports base and generated rates separately.
-- Reuse FSR depth and motion bindings, query texture allocator statistics once for the frame budget, and retire cold D3D12 command allocators when VRAM is under pressure.
-- Deduplicate pending decoded-block writes in DirectStorage. Limit the optional in-memory write backlog to 64 MiB on systems with up to 16 GiB RAM. Keep the 4 GiB disk cache cap and low-disk-space safeguards.
-- Reclaim ended GPU views that pin superseded render pools after live graphics changes, including changes to global illumination. Keep the existing recording grace period and wait for the GPU work to finish before clearing the views. Reset FSR temporal history after render rebuilds and pass the discontinuity to frame generation.
-- Optional Radeon foliage experiment from VODKA-RDNA / LarpCity #3535. Skips the quad query where an alpha kill is followed by sampling that needs implicit derivatives. Disabled by default. Enable it in F10 → Graphics → Level of detail → Foliage edges (experimental) and restart the game. The maintainer did not observe a clear visual change from the experiment on the RX 6600 XT. In the tested scene, distant trees had a different draw range on Low and Ultra.
-- The optional -CpuExperiment switch reserves a worker for urgent pipelines and limits background pipeline creation to one worker after the known pipelines are ready.
-- On the test PC with a Core i3-12100F and Radeon RX 6600 XT, the maintainer observed approximately 300–500 MB lower VRAM usage in selected scenes and about 100 MB lower RAM usage on average across informal comparisons. The mouse response and performance observations depend on the scene and system.
+This prerelease packages the tested Unified Pro runner. The executable retains its v3.15 Unified Pro label and is byte-identical to the build used for the rollback playtest.
+
+- Choose Xbox Series S, Xbox Series X, or the experimental PS5 Pro graphics profile under F10 → PS5 Pro → Console profile. Restart to apply. The PS5 Pro profile uses the Series X engine path, keeps its own graphics settings and shares saved games.
+- On first selecting Pro with 8 GiB or less of detected dedicated VRAM, reduce BVH quality, reflections and high-detail vehicles, and disable distant RT shadows and full-resolution fog. A faster Radeon with at least 12 GiB is recommended for the full Pro profile.
+- Changing the scale of an inactive external upscaler no longer requests a render reset. The setting is retained for later use. Removed DittoSR from the menu because it selected the built-in upscaler. Reduced reference-count operations during FSR dispatch.
+- The initial 1080p profile uses FSR Quality 62.5%, XeSS 5× with early XeLL, Low soft shadows and the game's default tree quality. Existing profiles keep their saved values.
+
+## Experimental features and playtest results
+
+PS5 Pro, optional Radeon foliage edges and CPU pipeline prioritization remain experimental. The foliage toggle defaults to off. CPU prioritization can be enabled with -CpuExperiment to give urgent pipelines priority. Early XeLL can be toggled in F10 and is enabled in the starting profile. AMD Enhanced Sync is an Adrenalin per-application setting. Radeon GPU Profiler is a separate AMD tool for capturing graphics queues and event timings.
+
+The separate trials for eager descriptor release and XeLL before control polling were kept outside this release after a playtest reported less smooth mouse motion and city driving. The separate D3D12 batch returned 16.28 base FPS on baseline and 15.75 on the candidate in one paired run. These trials do not establish a general performance gain.
+
+Test setup: Core i3-12100F, Radeon RX 6600 XT 8 GiB, 16 GB of RAM and Windows 10. If this prerelease feels less smooth on your system, use [Kadrift v3.15](https://github.com/mynameisboss67/kadrift/releases/tag/v3.15).
 
 See [Quick start](QUICKSTART.md) and [Credits](CREDITS.md).
