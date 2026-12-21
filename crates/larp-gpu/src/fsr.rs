@@ -174,6 +174,7 @@ struct Runtime {
 struct Upscaler {
     handle: ffx::Context,
     reset_pending: bool,
+    render_epoch: Option<u64>,
 }
 
 impl Upscaler {
@@ -184,12 +185,18 @@ impl Upscaler {
     fn record(
         &mut self,
         d: &mut DispatchUpscale,
+        render_epoch: u64,
         dispatch: impl FnOnce(&mut ffx::Context, &DispatchUpscale) -> u32,
     ) -> u32 {
-        d.reset = u8::from(d.reset != 0 || self.reset_pending);
+        let render_changed = self.render_epoch != Some(render_epoch);
+        d.reset = u8::from(d.reset != 0 || self.reset_pending || render_changed);
         let result = dispatch(&mut self.handle, d);
         // A failed attempt cannot consume a reset, including a camera cut.
         self.reset_pending = result != ffx::OK;
+        if render_changed && result == ffx::OK {
+            self.render_epoch = Some(render_epoch);
+            tracing::info!(render_epoch, "FSR: reset temporal history after a render reset or first dispatch");
+        }
         result
     }
 }
@@ -386,7 +393,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    let upscaler = Upscaler { handle: context, reset_pending: false };
+    let upscaler = Upscaler { handle: context, reset_pending: false, render_epoch: None };
     (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(upscaler) })) }, ffx::OK)
 }
 
@@ -573,7 +580,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
             crate::cardzones::own(list, "layer: FSR upscaler");
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            let evaluated = context.record(&mut d, |handle, desc| {
+            let evaluated = context.record(&mut d, crate::dlss::render_epoch(), |handle, desc| {
                 // SAFETY: the runtime's context, an open list and live host resources.
                 unsafe { (api.dispatch)(handle, &desc.header) }
             });

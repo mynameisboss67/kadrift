@@ -66,8 +66,12 @@ pub fn graphics_settings_changed() {
 }
 
 pub(crate) fn settings_trim_active() -> bool {
+    settings_trim_epoch().is_some()
+}
+
+pub(crate) fn settings_trim_epoch() -> Option<u64> {
     let from = SETTINGS_TRIM_FROM.load(Relaxed);
-    from != 0 && (from..from.saturating_add(15_000)).contains(&crate::host::now_ms())
+    (from != 0 && (from..from.saturating_add(15_000)).contains(&crate::host::now_ms())).then_some(from)
 }
 
 /// Already sampled with hysteresis by the pager. Never query Windows per read.

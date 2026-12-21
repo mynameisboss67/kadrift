@@ -75,6 +75,11 @@ static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
+static RENDER_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn render_epoch() -> u64 {
+    RENDER_EPOCH.load(Relaxed)
+}
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
@@ -281,6 +286,7 @@ pub fn external_active() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    RENDER_EPOCH.fetch_add(1, Relaxed);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {

@@ -1103,25 +1103,56 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now, pressure);
 }
 
-/// At a quiescent submit boundary, let ended title views stop pinning a
-/// superseded pool's heap. The ordinary sweep can also run behind flights,
-/// so descriptor edits must not be added to that path.
-fn reclaim_pool_views() {
-    static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
-    let before = crate::regions::pool_placements();
-    if before < 2 || started() > finished() {
-        return;
+#[derive(Default)]
+struct PoolViewSweep {
+    observed: u64,
+    ready_frame: u64,
+    last: (u64, u64, u64),
+    forced_trim: Option<u64>,
+}
+
+impl PoolViewSweep {
+    fn ready(&mut self, placement: u64, frame: u64, ended: u64, now: u64) -> bool {
+        if self.observed != placement {
+            self.observed = placement;
+            // Same recording grace as slotfree: lists from the earlier pool
+            // may still be reaching the submit thread after the reset.
+            self.ready_frame = frame.saturating_add(3);
+        }
+        frame >= self.ready_frame && (self.last.0 != placement
+            || (self.last.1 != ended && now.saturating_sub(self.last.2) >= 1_000))
     }
+
+    fn can_settle(&self, trim: Option<u64>, placement: u64) -> bool {
+        self.last.0 != placement && trim.is_some() && self.forced_trim != trim
+    }
+}
+
+/// Under the submission lock, let ended views stop pinning superseded heaps.
+/// Prefer an empty queue, with at most one explicit drain after a live change
+/// if the new heap is in use and there has been no idle submission boundary.
+fn reclaim_pool_views(host: &Host, submitted: &mut [u64; 2], trim: Option<u64>) {
+    static SWEEP: Mutex<PoolViewSweep> = Mutex::new(PoolViewSweep {
+        observed: 0, ready_frame: 0, last: (0, 0, 0), forced_trim: None,
+    });
+    let before = crate::regions::pool_placements();
+    if before < 2 { return; }
     let now = now_ms();
     let ended = crate::descriptor::ended_count();
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.0 == before && (last.1 == ended || now < last.2 + 1000) {
+    let mut sweep = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+    if !sweep.ready(before, crate::frame::current(), ended, now) {
         return;
+    }
+    if started() > finished() {
+        if !sweep.can_settle(trim, before) { return; }
+        sweep.forced_trim = trim;
+        host.settle(submitted, WHY_SYNC);
+        if started() > finished() { return; }
     }
     // A generation change must also reconsider views that ended before the
     // old reservation was superseded. On later passes use the bounded log.
-    let entries = (last.0 == before)
-        .then(|| crate::descriptor::ended_in(last.1, ended))
+    let entries = (sweep.last.0 == before)
+        .then(|| crate::descriptor::ended_in(sweep.last.1, ended))
         .flatten()
         .map(|mut entries| {
             entries.sort_unstable();
@@ -1129,14 +1160,38 @@ fn reclaim_pool_views() {
             entries
         });
     let count = crate::descriptor::reclaim_pool_views(before, entries.as_deref());
-    if count > 0 || last.0 != before {
+    if count > 0 || sweep.last.0 != before {
         tracing::info!(before, count, "alias pool: retired ended views of superseded placements");
     }
-    *last = (before, ended, now);
+    sweep.last = (before, ended, now);
     let finished = finished();
     // Current-arena pressure policy is sampled only by periodic sweep().
     crate::shadow::trim_uploads(finished, now, false);
     crate::heapfeed::trim_uploads(finished, now, false);
+}
+
+#[cfg(test)]
+mod pool_view_sweep_tests {
+    use super::PoolViewSweep;
+
+    #[test]
+    fn allow_recording_grace_and_at_most_one_forced_drain_per_change() {
+        let mut sweep = PoolViewSweep::default();
+        assert!(!sweep.ready(2, 10, 4, 2_500));
+        assert!(!sweep.ready(2, 12, 4, 2_700));
+        assert!(sweep.ready(2, 13, 4, 3_000));
+        assert!(!sweep.can_settle(None, 2));
+        assert!(sweep.can_settle(Some(2_000), 2));
+        sweep.forced_trim = Some(2_000);
+        sweep.last = (2, 4, 3_000);
+        assert!(!sweep.ready(2, 14, 5, 3_200));
+        assert!(sweep.ready(2, 24, 5, 4_000));
+        assert!(!sweep.can_settle(Some(4_000), 2));
+        assert!(!sweep.ready(3, 25, 5, 4_100));
+        assert!(sweep.ready(3, 28, 5, 4_200));
+        assert!(!sweep.can_settle(Some(2_000), 3));
+        assert!(sweep.can_settle(Some(4_000), 3));
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -11795,7 +11850,6 @@ impl Host {
             sweepfree::sweep();
         } else if !behind {
             sweep();
-            reclaim_pool_views();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
             // Run sweep without draining the GPU pipeline: stage::sweep and
@@ -11803,6 +11857,10 @@ impl Host {
             // refcounts, and deferred retirement (`retire_release`).
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        }
+        let trim = crate::cardmem::settings_trim_epoch();
+        if !behind || trim.is_some() {
+            reclaim_pool_views(self, &mut submitted, trim);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();

@@ -5,6 +5,7 @@ fn upscaler() -> Upscaler {
     Upscaler {
         handle: std::ptr::null_mut(),
         reset_pending: false,
+        render_epoch: Some(0),
     }
 }
 
@@ -30,15 +31,29 @@ fn frame(reset: bool) -> DispatchUpscale {
 }
 
 fn attempt(ctx: &mut Upscaler, cut: bool, result: u32) -> bool {
+    attempt_at(ctx, cut, result, 0)
+}
+
+fn attempt_at(ctx: &mut Upscaler, cut: bool, result: u32, render_epoch: u64) -> bool {
     let mut d = frame(cut);
     let mut received = None;
-    let code = ctx.record(&mut d, |_, desc| {
+    let code = ctx.record(&mut d, render_epoch, |_, desc| {
         received = Some(desc.reset);
         result
     });
     assert_eq!(code, result);
     assert_eq!(received, Some(d.reset));
     d.reset != 0
+}
+
+#[test]
+fn graphics_rollback_restarts_history_once_even_when_the_sdk_retries() {
+    let mut ctx = upscaler();
+    assert!(attempt_at(&mut ctx, false, ffx::ERROR, 1));
+    assert!(attempt_at(&mut ctx, false, ffx::OK, 1));
+    assert!(!attempt_at(&mut ctx, false, ffx::OK, 1));
+    assert!(attempt_at(&mut ctx, false, ffx::OK, 2));
+    assert!(!attempt_at(&mut ctx, false, ffx::OK, 2));
 }
 
 #[test]
@@ -72,7 +87,7 @@ fn recovered_frame_keeps_current_jitter_and_signed_motion_for_fsr_and_fg() {
     ctx.skip();
     let named: [This; 7] = std::array::from_fn(|i| std::ptr::without_provenance(i + 1));
     let mut d = frame(false);
-    ctx.record(&mut d, |_, desc| {
+    ctx.record(&mut d, 0, |_, desc| {
         assert_eq!(desc.reset, 1);
         assert_eq!(desc.jitter, [-0.25, 1.0 / 6.0]);
         assert_eq!(desc.vectors_scale, [1200.0, -672.0]);
