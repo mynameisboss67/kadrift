@@ -576,6 +576,18 @@ fn dispatched_list() -> &'static HashSet<String> {
     DISPATCHED.get_or_init(|| if keep_drawn() { super::created::dispatched() } else { HashSet::new() })
 }
 
+static CPU_PIPELINE_PRIORITY: OnceLock<()> = OnceLock::new();
+
+/// Enables the menu's experimental pipeline policy for this process.
+pub fn enable_cpu_pipeline_priority() {
+    let _ = CPU_PIPELINE_PRIORITY.set(());
+}
+
+/// Whether the menu enabled the experimental policy for this process.
+pub fn uses_cpu_pipeline_priority() -> bool {
+    CPU_PIPELINE_PRIORITY.get().is_some()
+}
+
 /// `LARP_PIPELINE_HOLD` (`all`, the default, or `drawn`): what the title is
 /// held at its menu for ([`holding_input`]) and its render phases wait for
 /// ([`wait_until_all_made`]).
@@ -605,7 +617,9 @@ fn dispatched_list() -> &'static HashSet<String> {
 fn hold_drawn() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !parse_hold_drawn(std::env::var("LARP_PIPELINE_HOLD").ok().as_deref()) {
+        let prioritize = uses_cpu_pipeline_priority()
+            || parse_hold_drawn(std::env::var("LARP_PIPELINE_HOLD").ok().as_deref());
+        if !prioritize {
             tracing::info!("pipelines: the title is held until every queued pipeline is made (LARP_PIPELINE_HOLD=all)");
             return false;
         }
@@ -645,7 +659,13 @@ fn parse_hold_drawn(value: Option<&str>) -> bool {
 /// worker makes only what the title waits for.
 fn background_workers() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
-    *COUNT.get_or_init(|| parse_background_workers(std::env::var("LARP_PIPELINE_BACKGROUND_THREADS").ok().as_deref()))
+    *COUNT.get_or_init(|| {
+        if uses_cpu_pipeline_priority() {
+            1
+        } else {
+            parse_background_workers(std::env::var("LARP_PIPELINE_BACKGROUND_THREADS").ok().as_deref())
+        }
+    })
 }
 
 fn parse_background_workers(value: Option<&str>) -> usize {
@@ -1075,6 +1095,9 @@ pub(crate) fn wait_line() {
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
+        if uses_cpu_pipeline_priority() {
+            return None;
+        }
         let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
         if let Some(d) = budget {
             tracing::info!(

@@ -45,6 +45,7 @@ const fn panel_toggle(part: Part) -> Start {
 pub(super) const STARTS: &[Start] = &[
     Start { key: "xell_early", store: Store::Menu, values: ON_OFF, first: Some("KADRIFT_XELL_EARLY") },
     Start { key: "experimental_foliage", store: Store::Menu, values: OFF_ON, first: Some("LARP_KILLS_GO_ON") },
+    Start { key: "pipeline_priority", store: Store::Menu, values: OFF_ON, first: None },
     Start {
         key: "sun_cascade_shadows",
         store: Store::Menu,

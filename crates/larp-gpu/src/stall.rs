@@ -179,7 +179,9 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
-        if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
+        if let Some((what, arg, since)) = self.before
+            && let Some(s) = slot()
+        {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
             s.since.store(since, Relaxed);
@@ -192,6 +194,9 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    if larp_core::logging::disabled() {
+        return Noted { before: None, zone };
+    }
     let Some(s) = slot() else {
         return Noted { before: None, zone };
     };
@@ -224,6 +229,9 @@ pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(
 /// changes: a thread that takes the lock again and again within the same
 /// tenth of a second reads the line and leaves it shared.
 pub(crate) fn took(which: usize) {
+    if larp_core::logging::disabled() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(s) = slot() {
         s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
@@ -251,8 +259,9 @@ pub(crate) fn start() {
         return;
     }
     ONCE.call_once(|| {
+        let report_stalls = !larp_core::logging::disabled();
         COARSE.store(now_ms(), Relaxed);
-        let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
+        let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(move || {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
             // Said at the time, and once more at three times it (what
@@ -261,7 +270,11 @@ pub(crate) fn start() {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
+                // Resource lifetimes use the coarse clock even in quiet play.
                 crate::host::tick();
+                if !report_stalls {
+                    continue;
+                }
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
@@ -338,6 +351,9 @@ fn name_of(thread: u32) -> String {
 /// Says what every thread with a slot is waiting for, and the locks'
 /// state, under `why`.
 pub(crate) fn say(why: &str) {
+    if larp_core::logging::disabled() {
+        return;
+    }
     let now = now_ms();
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     let mut lines = Vec::new();

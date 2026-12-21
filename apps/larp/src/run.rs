@@ -209,11 +209,10 @@ pub fn run(
         );
     }
     larp_loader::report_crashes();
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
-    // The PC's figures in the log's head, and with the run's options in every crash report
-    // (8 December: most reports came without them). Folders are left out of the options: they
-    // name the player's user.
-    {
+    if !larp_core::logging::disabled() {
+        larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+        larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+        // Folders are left out of the options: they can identify the player.
         let cache = std::env::var_os("LARP_CACHE_DIR").map(std::path::PathBuf::from);
         let system = larp_hle::sysreport::system(title_dir, cache.as_deref());
         let mut options: Vec<String> = std::env::vars()
@@ -234,8 +233,6 @@ options: {}
     }
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
-    // Every thread's stack when the title stops for good (the stall observer).
-    larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -587,6 +584,9 @@ pub fn menu_choices(exe: &Path) {
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+    if value("pipeline_priority").as_deref() == Some("1") {
+        larp_gpu::pipeline::enable_cpu_pipeline_priority();
+    }
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 17] = [
         ("experimental_foliage", "LARP_KILLS_GO_ON", |v| (v == "1").then_some("1")),
         ("xell_early", "KADRIFT_XELL_EARLY", |v| match v {

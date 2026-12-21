@@ -217,7 +217,7 @@ pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
 
 /// Title debug output goes to our log (no debugger needs to be attached).
 pub extern "system" fn OutputDebugStringA(text: *const u8) {
-    if !text.is_null() {
+    if !text.is_null() && !larp_core::logging::disabled() {
         let text = narrow(text);
         host::note_title_output(text.trim());
         tracing::info!(target: "title", "{}", text.trim_end());
@@ -226,7 +226,7 @@ pub extern "system" fn OutputDebugStringA(text: *const u8) {
 
 /// See [`OutputDebugStringA`].
 pub extern "system" fn OutputDebugStringW(text: *const u16) {
-    if !text.is_null() {
+    if !text.is_null() && !larp_core::logging::disabled() {
         let text = wide(text);
         host::note_title_output(text.trim());
         tracing::info!(target: "title", "{}", text.trim_end());

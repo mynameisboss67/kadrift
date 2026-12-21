@@ -6,8 +6,7 @@ param(
     [string]$CacheDirectory,
     [switch]$DryRun,
     [switch]$VerifyXeSS,
-    [switch]$EarlyInput,
-    [switch]$CpuExperiment
+    [switch]$EarlyInput
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -39,9 +38,10 @@ if ($console -eq 'ps5-pro' -and [IO.File]::Exists($proSettingsPath)) { $settings
 $language = Read-KtoIniValue $settingsPath 'language'
 if (!$language) { $language = Read-KtoIniValue (Join-Path $PSScriptRoot 'recommended.ini') 'language' }
 if ($language -notmatch '^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$') { $language = 'en' }
+$writeLogs = $Mode -ne 'Play' -or $VerifyXeSS
 $logLevel = if ($Mode -ne 'Play') { 'info' } elseif ($VerifyXeSS) {
     'error,larp_gpu::xefg=info,larp_gpu::xepacing=info'
-} else { 'error' }
+} else { 'off' }
 
 if ($Mode -eq 'Prepare') {
     $arguments = @('prepare-shaders', $game, '--pipelines', '--lang', $language)
@@ -49,17 +49,20 @@ if ($Mode -eq 'Prepare') {
     $arguments = @('run', $title, '--execute', '--lang', $language, '--', '-skipToIIS')
 }
 
-$logDir = Join-Path $state 'logs'
-$stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
-$logBase = Join-Path $logDir ($Mode.ToLowerInvariant() + '-' + $stamp)
+$logDir = $logBase = $null
+if ($writeLogs) {
+    $logDir = Join-Path $state 'logs'
+    $stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+    $logBase = Join-Path $logDir ($Mode.ToLowerInvariant() + '-' + $stamp)
+}
 
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = Join-Path $PSScriptRoot 'larp.exe'
 $start.WorkingDirectory = $state
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
-$start.RedirectStandardOutput = $true
-$start.RedirectStandardError = $true
+$start.RedirectStandardOutput = $writeLogs
+$start.RedirectStandardError = $writeLogs
 # Only the path may contain spaces. Double the trailing slash of a drive root before the quote.
 $arguments[1] = '"' + ($arguments[1] -replace '(\\+)$', '$1$1') + '"'
 $start.Arguments = $arguments -join ' '
@@ -112,12 +115,13 @@ foreach ($key in 'RUST_FRAME_TIMES','LARP_CAPTURE','LARP_R36_VISUAL','LARP_R36_S
     'LARP_XESS_FG','LARP_FG_TRACE','LARP_R2_MEMORY_TRACE') {
     $vars.Remove($key)
 }
-if ($CpuExperiment -and $Mode -ne 'Prepare') {
-    # Finish the known draw set first. When it is ready, keep a separate
-    # urgent worker, with only one additional worker for background work.
-    $vars['LARP_PIPELINE_HOLD'] = 'drawn'
-    $vars['LARP_PIPELINE_BACKGROUND_THREADS'] = '1'
-    $vars.Remove('LARP_PIPELINE_WAIT_MS')
+if (!$writeLogs) {
+    foreach ($key in 'LARP_D3D12_DEBUG','LARP_STACKS','LARP_STACKS_AT_KILL','LARP_R39_PSO_TRACE',
+        'LARP_R3_CPU_TRACE','LARP_ROUND2_GPU_TRACE','LARP_DRAW_SPARES_PROFILE','LARP_FRAME_WARP_TRACE',
+        'LARP_CLZERO_STATS','LARP_KTO39_HLE_IO_TRACE','LARP_STALE_TRACE','LARP_DUMP_TARGETS',
+        'LARP_DUMP_DRAW_BYTES','LARP_DUMP_PIPELINES','LARP_DUMP_PROGRAMS','LARP_ALIAS_POOL_DUMP','LARP_XMA_DUMP') {
+        $vars.Remove($key)
+    }
 }
 if ($Mode -eq 'Diagnostics') {
     $vars['RUST_FRAME_TIMES'] = $logBase + '-frames.csv'
@@ -142,6 +146,7 @@ if ($DryRun) {
         menuStreamBudgetMiB = Read-KtoIniValue $menuSettings 'stream_budget'
         menuCardBudgetMiB = Read-KtoIniValue $menuSettings 'card_budget'
         logLevel = $vars['LARP_LOG']
+        writesLogs = $writeLogs
         frameCapture = $vars.ContainsKey('RUST_FRAME_TIMES')
         memoryTrace = $vars.ContainsKey('LARP_R2_MEMORY_TRACE')
         fsrVersion = $vars['LARP_FSR_VERSION']
@@ -149,8 +154,7 @@ if ($DryRun) {
         overlayTheme = $vars['KADRIFT_UI_THEME']
         earlyInput = if ($vars.ContainsKey('KADRIFT_XELL_EARLY')) { $vars['KADRIFT_XELL_EARLY'] -eq '1' }
             else { (Read-KtoIniValue $menuSettings 'xell_early') -ne '0' }
-        pipelineHold = $vars['LARP_PIPELINE_HOLD']
-        pipelineBackgroundWorkers = $vars['LARP_PIPELINE_BACKGROUND_THREADS']
+        pipelinePriority = $Mode -ne 'Prepare' -and (Read-KtoIniValue $menuSettings 'pipeline_priority') -eq '1'
         storageCacheGiB = $vars['LARP_DSTORAGE_CACHE_GB']
         idleRamTrim = $vars['LARP_R3_RAM_RESERVE'] -eq '1' -and $vars['LARP_UPLOAD_IDLE_PRESSURE'] -eq '1'
         nativeXeSSOutput = $vars['LARP_XESS_NATIVE_OUTPUT'] -eq '1'
@@ -182,23 +186,32 @@ $initial = Join-Path (Split-Path -Parent $settings) 'kto-owner.ini'
 if ($Mode -ne 'Prepare' -and ![IO.File]::Exists($initial)) {
     [IO.File]::Copy($settings,$initial,$false)
 }
-[void][IO.Directory]::CreateDirectory($logDir)
-
-# Drain both pipes concurrently. Preserve UTF-8 output and the runner's exit code on PS 5.1.
 $stdout = $stderr = $process = $null
 try {
-    $stdout = [IO.File]::Open($logBase + '.log', 'CreateNew', 'Write', 'Read')
-    $stderr = [IO.File]::Open($logBase + '.err.log', 'CreateNew', 'Write', 'Read')
+    if ($writeLogs) {
+        [void][IO.Directory]::CreateDirectory($logDir)
+        $stdout = [IO.File]::Open($logBase + '.log', 'CreateNew', 'Write', 'Read')
+        $stderr = [IO.File]::Open($logBase + '.err.log', 'CreateNew', 'Write', 'Read')
+    }
     $process = [Diagnostics.Process]::Start($start)
-    $outTask = $process.StandardOutput.BaseStream.CopyToAsync($stdout)
-    $errTask = $process.StandardError.BaseStream.CopyToAsync($stderr)
+    if ($writeLogs) {
+        # Drain both pipes concurrently and preserve UTF-8 output on PowerShell 5.1.
+        $outTask = $process.StandardOutput.BaseStream.CopyToAsync($stdout)
+        $errTask = $process.StandardError.BaseStream.CopyToAsync($stderr)
+    }
     $process.WaitForExit()
-    [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask))
+    if ($writeLogs) {
+        [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask))
+    }
     $code = $process.ExitCode
 } finally {
     if ($process) { $process.Dispose() }
     if ($stdout) { $stdout.Dispose() }
     if ($stderr) { $stderr.Dispose() }
 }
-if ($code -ne 0) { [Console]::Error.WriteLine("Runner exited with code $code. See $logBase.err.log") }
+if ($code -ne 0) {
+    $message = "Runner exited with code $code."
+    if ($writeLogs) { $message += " See $logBase.err.log" }
+    [Console]::Error.WriteLine($message)
+}
 exit $code

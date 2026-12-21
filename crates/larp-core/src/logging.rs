@@ -60,11 +60,26 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+fn directive() -> Option<String> {
+    std::env::var("LARP_LOG").or_else(|_| std::env::var("RUST_LOG")).ok()
+}
+
+fn is_off(filter: Option<&str>) -> bool {
+    filter.is_some_and(|filter| filter.trim().eq_ignore_ascii_case("off"))
+}
+
+/// Whether the requested log level disables diagnostics completely.
+pub fn disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| is_off(directive().as_deref()))
+}
+
 pub fn init() {
-    let filter = std::env::var("LARP_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
+    let directive = directive();
+    if is_off(directive.as_deref()) {
+        return;
+    }
+    let filter = directive.and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
     let _ = tracing_subscriber::registry()
         .with(CAP)

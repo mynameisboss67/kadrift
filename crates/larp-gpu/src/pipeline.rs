@@ -1231,6 +1231,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
+pub use make::{enable_cpu_pipeline_priority, uses_cpu_pipeline_priority};
 
 /// Whether the AMD host's compiler makes the breakable-glass prepass (`make`).
 pub(crate) fn set_glass_safe(safe: bool) {

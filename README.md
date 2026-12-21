@@ -13,8 +13,8 @@ The VRAM budget comes from the active adapter. Automatic console selection uses 
 Use an x64 Visual Studio developer shell with C++ build tools, Windows SDK with DXC and Rust via rustup. The repository pins the toolchain. Supply your title files outside the source tree.
 
 ```powershell
-$env:LARP_RELEASE_VERSION = '4.7.4 Kadrift v3.15 Unified Pro'
-$env:VODKA_BUILD_ID = 'kadrift-amd-response-315-pro-unified'
+$env:LARP_RELEASE_VERSION = '4.7.4 Kadrift v3.16-pre.1'
+$env:VODKA_BUILD_ID = 'kadrift316pre1'
 cargo build --locked --release -p larp
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tools\Test-Public.ps1
 ```

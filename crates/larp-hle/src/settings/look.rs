@@ -92,6 +92,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "kto.tab.pacing", &[("kto.section.frames", &["frame_rate","sync_interval","frame_generation","frame_generator","+xell_early","+fg_backend","reflex","antilag2"]),
+            ("look.section.performance", &["+pipeline_priority"]),
             ("kto.section.camera", &["+vehicle_auto_center","first_person"])],
     ),
     ("kto.tab.profiles", &[("kto.section.profiles", &["*p0","*p3","*export","*import"])]),
@@ -301,6 +302,12 @@ fn t(key: &str) -> &str {
         "kto.section.shadows" => kto("Shadows", "Тени"),
         "kto.tab.pacing" => kto("Frame pacing", "Плавность"),
         "kto.section.frames" => kto("Frames", "Кадры"),
+        "look.section.performance" => kto("Performance", "Производительность"),
+        "look.start.pipeline_priority.label" => kto("CPU pipeline priority (experimental)", "Приоритет конвейеров CPU (эксперимент)"),
+        "look.start.pipeline_priority.about" => kto(
+            "Prioritizes pipelines needed by the current scene and limits background compilation to one worker. Requires an existing list of previously used pipelines.",
+            "Даёт приоритет конвейерам, нужным текущей сцене, и оставляет один поток для фоновой компиляции. Требуется список конвейеров из предыдущих запусков.",
+        ),
         "kto.section.camera" => kto("Driving camera   ·   F8", "Камера за рулём   ·   F8"),
         "look.start.xell_early.label" => kto("XeLL early input (experimental)", "Ранний ввод XeLL (эксперимент)"),
         "look.start.xell_early.about" => kto("Move XeLL's wait ahead of the game tick once XeSS frame generation is active.",
@@ -753,6 +760,8 @@ fn view(s: &State) -> View {
                     let pending = o.key == "experimental_foliage"
                         && !fixed
                         && (o.values[at].0 == "1") != std::env::var("LARP_KILLS_GO_ON").is_ok_and(|v| v.trim() == "1");
+                    let pending = pending || o.key == "pipeline_priority"
+                        && (o.values[at].0 == "1") != larp_gpu::pipeline::uses_cpu_pipeline_priority();
                     pending_any |= pending;
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));

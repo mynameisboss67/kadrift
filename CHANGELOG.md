@@ -1,10 +1,12 @@
 # Kadrift v3.16-pre.1
 
-This prerelease packages the tested Unified Pro runner. The executable retains its v3.15 Unified Pro label and is byte-identical to the build used for the rollback playtest.
+This prerelease is based on the Unified Pro runner used for the playtest.
 
 - Choose Xbox Series S, Xbox Series X, or the experimental PS5 Pro graphics profile under F10 → PS5 Pro → Console profile. Restart to apply. The PS5 Pro profile uses the Series X engine path, keeps its own graphics settings and shares saved games.
 - On first selecting Pro with 8 GiB or less of detected dedicated VRAM, reduce BVH quality, reflections and high-detail vehicles, and disable distant RT shadows and full-resolution fog. A faster Radeon with at least 12 GiB is recommended for the full Pro profile.
 - Changing the scale of an inactive external upscaler no longer requests a render reset. The setting is retained for later use. Removed DittoSR from the menu because it selected the built-in upscaler. Reduced reference-count operations during FSR dispatch.
+- Normal play skips file logging, diagnostic captures and stall reports. The frame and memory counters still drive the F9 overlay.
+- CPU pipeline priority is under F10 → Frame pacing → Performance. It is experimental, off by default and applies after a restart.
 - The initial 1080p profile uses FSR Quality 62.5%, XeSS 5× with early XeLL, Low soft shadows and the game's default tree quality. Existing profiles keep their saved values.
 
 # Kadrift v3.15
@@ -15,7 +17,6 @@ This prerelease packages the tested Unified Pro runner. The executable retains i
 - Deduplicate pending decoded-block writes in DirectStorage. Limit the optional in-memory write backlog to 64 MiB on systems with up to 16 GiB RAM. Keep the 4 GiB disk cache cap and low-disk-space safeguards.
 - Reclaim ended views that pin old render pools after settings changes, and reset temporal history after a render rebuild.
 - Add opt-in Radeon foliage shader handling. Enable it in F10 → Graphics → Level of detail → Foliage edges (experimental) and restart the game.
-- The optional -CpuExperiment switch reserves a worker for urgent pipelines and limits background pipeline creation to one worker after the known pipelines are ready.
 - On the test PC with a Core i3-12100F and Radeon RX 6600 XT, the maintainer observed approximately 300–500 MB lower VRAM usage in selected scenes and about 100 MB lower RAM usage on average across informal comparisons. The mouse response and performance observations depend on the scene and system.
 
 See [Quick start](QUICKSTART.md) and [Credits](CREDITS.md).
