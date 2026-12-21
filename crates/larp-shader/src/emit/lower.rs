@@ -1298,6 +1298,7 @@ struct Lower<'a> {
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
     quad_live_on: HashSet<Value>,
+    quad_derivative_blocks: Option<Vec<bool>>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
@@ -3268,6 +3269,14 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
     static MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FOLIAGE_QUAD_PARTNERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_foliage_quad_partners<R>(f: impl FnOnce() -> R) -> R {
+    let was = FOLIAGE_QUAD_PARTNERS.replace(true);
+    let result = f();
+    FOLIAGE_QUAD_PARTNERS.set(was);
+    result
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -3403,6 +3412,31 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
 fn implicit_derivatives(name: &str) -> bool {
     matches!(name, "image_sample" | "image_sample_o" | "image_sample_cl" | "image_sample_b" | "image_sample_b_cl")
+}
+
+/// Marks blocks that can reach a sample needing quad derivatives. A reverse
+/// walk shares the result among every kill in the same shader.
+fn quad_derivative_blocks(program: &Program) -> Vec<bool> {
+    let mut reaches_sample = vec![false; program.blocks.len()];
+    let mut pending = Vec::new();
+    for (index, block) in program.blocks.iter().enumerate() {
+        if block.insts.iter().any(|inst| {
+            let name = inst.name();
+            implicit_derivatives(name) || matches!(name, "image_sample_c" | "image_sample_c_cl")
+        }) {
+            reaches_sample[index] = true;
+            pending.push(index);
+        }
+    }
+    while let Some(index) = pending.pop() {
+        for &pred in &program.blocks[index].preds {
+            if !reaches_sample[pred] {
+                reaches_sample[pred] = true;
+                pending.push(pred);
+            }
+        }
+    }
+    reaches_sample
 }
 
 /// Whether a `ds_swizzle_b32` of this offset reads within each quad: its 2-bit selectors, or
@@ -4203,6 +4237,7 @@ impl<'a> Lower<'a> {
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
+            quad_derivative_blocks: None,
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
@@ -8142,6 +8177,24 @@ impl<'a> Lower<'a> {
         let at = self.def_block.get(&v).copied();
         if !self.s.pixel || at != Some(self.cur_ir) {
             return Ok(t);
+        }
+        // VODKA-RDNA / LarpCity #3535: let lanes reach the export without
+        // querying their quad. Only do so when the continuation needs samples
+        // with implicit derivatives, to limit the work done by dead quads.
+        if FOLIAGE_QUAD_PARTNERS.get()
+            && let LaneExit::Branch { when, taken, not_taken } = self.x.st.exits[self.cur_ir]
+            && let Some((Atom::QuadLive(live), when_dead, when_live)) = self.x.st.bools.node(when)
+            && live == v
+            && matches!((when_dead, when_live), (Bool::FALSE, Bool::TRUE) | (Bool::TRUE, Bool::FALSE))
+        {
+            let continues = if when_live == Bool::TRUE { taken } else { not_taken };
+            let derivative_blocks = self.quad_derivative_blocks.get_or_insert_with(|| quad_derivative_blocks(self.x.p));
+            if derivative_blocks[continues] {
+                if self.quad_live_on.insert(v) {
+                    LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+                }
+                return Ok(t);
+            }
         }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
         let live = self.x.st.masks.get(&v).copied();

@@ -59,6 +59,7 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("native_half_ops", 1),
     ("native_min_max", 1),
     ("rdna4", 1),
+    ("foliage_quad_partners", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -81,6 +82,7 @@ fn takes(name: &str) -> bool {
         "native_half_ops" => super::half_convert::native_ops(),
         "native_min_max" => super::half_convert::native_min_max(),
         "rdna4" => lower::host_is_rdna4(),
+        "foliage_quad_partners" => super::foliage_quad_partners_enabled(),
         _ => true,
     }
 }

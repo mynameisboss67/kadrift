@@ -151,6 +151,9 @@ fn host_values(hash: &mut blake3::Hasher) {
         hash.update(value.as_bytes());
         hash.update(&[0]);
     }
+    if larp_shader::emit::foliage_quad_partners_enabled() {
+        hash.update(b"LARP_KILLS_GO_ON=1\0");
+    }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
 }
 

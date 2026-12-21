@@ -631,8 +631,8 @@ pub fn host_is_amd_now() -> bool {
 }
 
 pub fn learned_takes(container: &[u8]) -> bool {
-    *no_live_quads() == NoLiveQuads::ByHost
-        && lower::host_is_amd()
+    lower::host_is_amd()
+        && (*no_live_quads() == NoLiveQuads::ByHost || foliage_quad_partners_enabled())
         && Container::parse(container).is_ok_and(|c| {
             let h = by_hash::hash(&c);
             learned(h) && DEFAULT_NO_LIVE_QUADS.binary_search(&h).is_err()
@@ -713,6 +713,13 @@ pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(lower::host_is_amd())
 }
 
+/// Opt-in on Radeon. See VODKA-RDNA and LarpCity #3535 for the foliage discard form.
+pub fn foliage_quad_partners_enabled() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_is_amd()
+        && *REQUESTED.get_or_init(|| std::env::var("LARP_KILLS_GO_ON").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
 /// `LARP_NO_LIVE_QUADS` says: the form [`NoLiveQuads`] picks, for tools and tests.
 pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -734,10 +741,23 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), h)
-        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
-    if takes && !structure::live_quad_sources(p).is_empty() {
+    let policy = no_live_quads();
+    let on_learned_list = learned(h);
+    let leave_at_kill = policy.takes(lower::host_is_amd(), h)
+        || (*policy == NoLiveQuads::ByHost && lower::host_is_amd() && on_learned_list);
+    if leave_at_kill && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    // Keep driver exclusions even under a custom LARP_NO_LIVE_QUADS policy.
+    // Fall through to the normal translation if this form cannot be emitted.
+    if !leave_at_kill
+        && foliage_quad_partners_enabled()
+        && DEFAULT_NO_LIVE_QUADS.binary_search(&h).is_err()
+        && !on_learned_list
+        && !structure::live_quad_sources(p).is_empty()
+        && let Ok(shader) = lower::with_foliage_quad_partners(|| translate_structured(c, native, p))
+    {
+        return Ok(shader);
     }
     match translate_structured(c, native, p) {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {

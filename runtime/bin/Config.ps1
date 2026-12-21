@@ -80,12 +80,14 @@ function Get-KtoMenuPath([string]$StatePath) {
     return Join-Path (Split-Path -Parent (Get-KtoSettingsPath $StatePath)) 'menu_style.ini'
 }
 
-function Initialize-KtoSettings([string]$StatePath, [ValidateSet('en','ru')][string]$Language = 'en') {
+function Initialize-KtoSettings([string]$StatePath, [ValidateSet('en','ru')][string]$Language) {
     $file = Get-KtoSettingsPath $StatePath
     if (Test-Path -LiteralPath $file) { return }
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $file))
     $preset = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'recommended.ini'))
-    $preset = [regex]::Replace($preset, '(?m)^language = en(?=\r?$)', "language = $Language")
+    if ($Language) {
+        $preset = [regex]::Replace($preset, '(?m)^language = (en|ru)(?=\r?$)', "language = $Language")
+    }
     try {
         $stream = [IO.File]::Open($file, 'CreateNew', 'Write')
     } catch [IO.IOException] {
@@ -102,7 +104,7 @@ function Initialize-KtoSettings([string]$StatePath, [ValidateSet('en','ru')][str
         try {
             $stream = [IO.File]::Open($menu, 'CreateNew', 'Write')
             try {
-                $panel = [Text.Encoding]::ASCII.GetBytes("style = new`r`nperf_overlay = mini`r`n")
+                $panel = [Text.Encoding]::ASCII.GetBytes("style = new`r`nperf_overlay = 1`r`nxell_early = 1`r`n")
                 $stream.Write($panel, 0, $panel.Length)
             } finally { $stream.Dispose() }
         } catch [IO.IOException] {

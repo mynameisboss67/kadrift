@@ -7,7 +7,8 @@ param(
     [switch]$DryRun,
     [switch]$VerifyXeSS,
     [switch]$EarlyInput,
-    [switch]$CpuExperiment
+    [switch]$CpuExperiment,
+    [switch]$ExperimentalFoliage
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -33,6 +34,7 @@ $autoConsole = Resolve-KtoConsole auto $dedicated
 $console = Read-KtoIniValue $menuSettings 'console'
 if ($console -notin 'series-s','series-x') { $console = $autoConsole }
 $language = Read-KtoIniValue (Get-KtoSettingsPath $state) 'language'
+if (!$language) { $language = Read-KtoIniValue (Join-Path $PSScriptRoot 'recommended.ini') 'language' }
 if ($language -notmatch '^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$') { $language = 'en' }
 $logLevel = if ($Mode -ne 'Play') { 'info' } elseif ($VerifyXeSS) {
     'error,larp_gpu::xefg=info,larp_gpu::xepacing=info'
@@ -66,6 +68,7 @@ $vars['LARP_CACHE_DIR'] = if ($CacheDirectory) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDirectory)
 } else { Join-Path $state 'cache' }
 $vars['KADRIFT_UI_THEME'] = 'standard'
+$vars['LARP_KILLS_GO_ON'] = if ($ExperimentalFoliage) { '1' } else { '0' }
 if ($EarlyInput) { $vars['KADRIFT_XELL_EARLY'] = '1' }
 if (!$vars.ContainsKey('LARP_DSTORAGE_CACHE_GB')) { $vars['LARP_DSTORAGE_CACHE_GB'] = '4' }
 $vars['LARP_GAME_DIR'] = $game
@@ -136,6 +139,7 @@ if ($DryRun) {
         frameCapture = $vars.ContainsKey('RUST_FRAME_TIMES')
         memoryTrace = $vars.ContainsKey('LARP_R2_MEMORY_TRACE')
         fsrVersion = $vars['LARP_FSR_VERSION']
+        experimentalFoliage = $vars['LARP_KILLS_GO_ON'] -eq '1'
         overlayTheme = $vars['KADRIFT_UI_THEME']
         earlyInput = if ($vars.ContainsKey('KADRIFT_XELL_EARLY')) { $vars['KADRIFT_XELL_EARLY'] -eq '1' }
             else { (Read-KtoIniValue $menuSettings 'xell_early') -ne '0' }

@@ -2656,6 +2656,9 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: a pixel program's discard exits are made one exit (LARP_DEFER_DISCARDS)"
             );
         }
+        if larp_shader::emit::foliage_quad_partners_enabled() {
+            tracing::info!("shader translation: preserving quad partners for foliage sampling (LARP_KILLS_GO_ON=1)");
+        }
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
